@@ -10,9 +10,12 @@ A. EXIF copy. The old tool's HEIC -> JPG conversions lost their EXIF (date,
    HEIC's displayed size. The image data is kept byte for byte; the original JPG
    is copied to --aside-jpg first.
 B. HEIC files inside the backup. When a JPG with the same name sits in the
-   same folder, it is kept (and gets the EXIF as in A if it has none); otherwise
-   the HEIC is converted to a JPG next to it (quality 95, 4:2:0, EXIF with
-   Orientation 1, ICC profile kept). The HEIC is then moved to --aside-heic.
+   same folder, it is kept (and gets the EXIF as in A if it has none) if it
+   shows the same picture at the same size once its Orientation is applied, and
+   lacks neither the HEIC's date nor its GPS; otherwise both files stay. With
+   no JPG of that name, the HEIC is converted to one next to it (quality 95,
+   4:2:0, EXIF with Orientation 1, ICC profile kept). A HEIC whose JPG passed
+   or was written is then moved to --aside-heic.
 C. Files named .jpg whose content is not a JPEG: HEIC content is converted to a
    real JPG under the same name (the original moves to --aside-heic); video
    content is renamed to .mov / .mp4. Anything else is only reported.
@@ -63,7 +66,11 @@ SUBSAMPLING_420 = 2
 MAX_APP1 = 65533
 SPACE_MARGIN = 2 * 1024 ** 3
 THUMB = 32
-SAME_PICTURE_MAX = 6.0   # mean absolute grey-level difference of 32x32 thumbnails
+SAME_PICTURE_MAX = 6.0   # mean absolute RGB difference of 32x32 thumbnails
+SAME_CELL_MAX = 30       # largest difference of one cell: a local edit
+# EXIF Orientation -> the Pillow transpose that shows the picture upright
+UPRIGHT = {2: "FLIP_LEFT_RIGHT", 3: "ROTATE_180", 4: "FLIP_TOP_BOTTOM", 5: "TRANSPOSE",
+           6: "ROTATE_270", 7: "TRANSVERSE", 8: "ROTATE_90"}
 CHUNK = 4 * 1024 * 1024
 
 
@@ -135,16 +142,23 @@ def heic_meta(pillow_heif, path: str) -> dict:
     return {"size": tuple(heif.size), "tiff": tiff or None, "taken": taken}
 
 
-def thumbnail(Image, path: str) -> bytes:
+def thumbnail(Image, path: str, orientation: int = 1):
     with Image.open(path) as img:
-        img.draft("L", (THUMB * 8, THUMB * 8))
-        return img.convert("L").resize((THUMB, THUMB), Image.Resampling.BOX).tobytes()
+        img.draft("RGB", (THUMB * 8, THUMB * 8))
+        small = img.convert("RGB").resize((THUMB, THUMB), Image.Resampling.BOX)
+    if orientation in UPRIGHT:
+        small = small.transpose(Image.Transpose[UPRIGHT[orientation]])
+    return small
 
 
-def picture_difference(Image, heic: str, jpg: str) -> float:
-    """0 for the same picture; HEIC pixels come upright from pillow-heif."""
-    a, b = thumbnail(Image, heic), thumbnail(Image, jpg)
-    return sum(abs(x - y) for x, y in zip(a, b)) / len(a)
+def picture_difference(Image, heic: str, jpg: str, orientation: int = 1) -> tuple:
+    """(mean, largest cell, mean with the JPG upside down) for the pictures as
+    displayed: pillow-heif gives upright pixels, orientation is the JPG's."""
+    a, b = thumbnail(Image, heic), thumbnail(Image, jpg, orientation)
+    pixels = a.tobytes()
+    diffs = [abs(x - y) for x, y in zip(pixels, b.tobytes())]
+    turned = [abs(x - y) for x, y in zip(pixels, b.transpose(Image.Transpose.ROTATE_180).tobytes())]
+    return sum(diffs) / len(diffs), max(diffs), sum(turned) / len(turned)
 
 
 def app1_for(tiff: bytes) -> bytes:
@@ -266,6 +280,23 @@ def jpeg_head(path: str) -> tuple[bytes, dict]:
     return data, jpeg_segments(data)
 
 
+def jpeg_tags(info: dict) -> dict:
+    """Parsed EXIF of a JPG; empty when it has none or it is damaged."""
+    if info["exif"] is None:
+        return {}
+    try:
+        return exif.parse_tiff(info["exif"])
+    except Exception:
+        return {}
+
+
+def displayed_size(info: dict, orientation: int):
+    """JPG pixel size after its EXIF Orientation (5-8 are quarter turns)."""
+    if info["size"] and orientation in (5, 6, 7, 8):
+        return info["size"][::-1]
+    return info["size"]
+
+
 def plan_exif(plan: Plan, phase: str, heic: str, meta: dict, jpg: str) -> bool:
     """Record that heic may give its EXIF to jpg, if every check passes.
     finalize() turns the claims into actions."""
@@ -298,16 +329,21 @@ def plan_exif(plan: Plan, phase: str, heic: str, meta: dict, jpg: str) -> bool:
     return True
 
 
-def same_picture(plan: Plan, phase: str, heic: str, jpg: str) -> bool:
+def same_picture(plan: Plan, phase: str, heic: str, jpg: str, orientation: int = 1) -> str:
+    """The measured difference as text if both files show the same picture, else ''."""
     try:
-        diff = picture_difference(plan.Image, heic, jpg)
+        mean, cell, turned = picture_difference(plan.Image, heic, jpg, orientation)
     except Exception as exc:
         plan.errors.append((plain(heic), f"cannot compare with {plain(jpg)}: {type(exc).__name__}: {exc}"))
-        return False
-    if diff > SAME_PICTURE_MAX:
-        plan.skip(phase, heic, f"not the same picture as {plain(jpg)} (difference {diff:.1f})")
-        return False
-    return True
+        return ""
+    text = f"difference {mean:.1f}, largest cell {cell}"
+    if mean > SAME_PICTURE_MAX or cell > SAME_CELL_MAX:
+        plan.skip(phase, heic, f"not the same picture as {plain(jpg)} ({text})")
+        return ""
+    if turned < mean:
+        plan.skip(phase, heic, f"{plain(jpg)} fits better upside down ({text}, turned {turned:.1f})")
+        return ""
+    return text
 
 
 def finalize(plan: Plan) -> None:
@@ -399,28 +435,31 @@ def plan_phase_b(plan: Plan, pillow_heif, root: str, aside_heic: str) -> None:
             except OSError as exc:
                 plan.errors.append((plain(jpgs[0]), f"{type(exc).__name__}: {exc}"))
                 continue
-            if data[:2] != b"\xff\xd8" or info["size"] != meta["size"]:
-                plan.skip("B", full, f"kept: {plain(jpgs[0])} is not a JPEG of the same pixel size "
-                                     f"(JPG {info['size']}, HEIC {meta['size']})")
+            tags = jpeg_tags(info)
+            orientation = tags.get("ifd0", {}).get(0x0112, 1)
+            size = displayed_size(info, orientation)
+            if data[:2] != b"\xff\xd8" or size != meta["size"]:
+                plan.skip("B", full, f"kept: {plain(jpgs[0])} is not a JPEG of the same displayed size "
+                                     f"(JPG {size}, HEIC {meta['size']})")
                 continue
             if info["exif"] is None and meta["taken"] is not None:
                 if plan_exif(plan, "B", full, meta, jpgs[0]):
                     plan.pending_moves.append((full, aside, os.path.normcase(jpgs[0]),
                                                "the same picture is next to it as JPG and gets its EXIF"))
                 continue
-            jpg_taken = None
-            if info["exif"] is not None:
-                try:
-                    jpg_taken, _ = exif.exif_datetime(exif.parse_tiff(info["exif"]))
-                except Exception:
-                    jpg_taken = None
-            if jpg_taken is not None and meta["taken"] is not None and jpg_taken != meta["taken"]:
+            jpg_taken = exif.exif_datetime(tags)[0] if tags else None
+            if meta["taken"] is not None and jpg_taken != meta["taken"]:
                 plan.skip("B", full, f"kept: {plain(jpgs[0])} has EXIF date {jpg_taken}, "
                                      f"the HEIC {meta['taken']}")
                 continue
-            if not same_picture(plan, "B", full, jpgs[0]):
+            if meta["tiff"] and exif.exif_gps(exif.parse_tiff(meta["tiff"])) and not (
+                    tags and exif.exif_gps(tags)):
+                plan.skip("B", full, f"kept: the HEIC has GPS, {plain(jpgs[0])} has none")
                 continue
-            plan.pending_moves.append((full, aside, None, "the same picture is next to it as JPG"))
+            same = same_picture(plan, "B", full, jpgs[0], orientation)
+            if not same:
+                continue
+            plan.pending_moves.append((full, aside, None, f"the same picture is next to it as JPG: {same}"))
             continue
         target = os.path.splitext(full)[0] + ".jpg"
         if os.path.normcase(target) in plan.targets or os.path.exists(target):

@@ -241,6 +241,73 @@ class FixFinalTests(unittest.TestCase):
         self.assertFalse((self.apr / "IMG_0028.HEIC").exists())
         self.assertTrue((self.aside_heic / "2021" / "04_April" / "202104__" / "IMG_0028.HEIC").exists())
 
+    def camera_jpg(self, name: str, taken: datetime, orientation: int = 6, gps: bool = True,
+                   edit=None) -> Path:
+        """HEIC plus a JPG as a phone writes it: stored turned, Orientation says how to show it."""
+        heic = self.apr / (name + ".HEIC")
+        write_heic(heic, taken)
+        with Image.open(heic) as src:
+            stored = src.convert("RGB").transpose(Image.Transpose.ROTATE_90)
+        if edit:
+            stored = edit(stored)
+        self.assertEqual(stored.size, self.size[::-1])
+        jpg = self.apr / (name + ".JPG")
+        stored.save(jpg, "JPEG", quality=95, exif=b"Exif\x00\x00" + tiff_exif(taken, orientation, gps))
+        return jpg
+
+    def test_camera_jpg_with_orientation_replaces_the_heic(self):
+        taken = datetime(2021, 4, 26, 12, 24, 28)
+        jpg = self.camera_jpg("IMG_0531", taken)
+        before = jpg.read_bytes()
+        code, _ = self.run_tool("--apply")
+        self.assertEqual(code, 0, self.last_log())
+        self.assertEqual(jpg.read_bytes(), before)
+        self.assertFalse((self.apr / "IMG_0531.HEIC").exists())
+        self.assertTrue((self.aside_heic / "2021" / "04_April" / "202104__" / "IMG_0531.HEIC").exists())
+
+    def test_camera_jpg_that_would_lose_something_keeps_the_heic(self):
+        taken = datetime(2021, 4, 26, 12, 24, 28)
+        self.camera_jpg("IMG_0532", taken, orientation=1)   # really sideways
+        self.camera_jpg("IMG_0533", taken, orientation=8)   # upside down
+        self.camera_jpg("IMG_0534", taken, gps=False)
+        code, _ = self.run_tool("--apply")
+        self.assertEqual(code, 0, self.last_log())
+        for name in ("IMG_0532", "IMG_0533", "IMG_0534"):
+            self.assertTrue((self.apr / (name + ".HEIC")).exists(), name)
+        log = self.last_log()
+        self.assertIn("not a JPEG of the same displayed size", log)
+        self.assertIn("not the same picture as", log)
+        self.assertIn("the HEIC has GPS", log)
+
+    def test_edited_camera_jpg_keeps_the_heic(self):
+        def patch(img):
+            img.paste((255, 0, 0), (0, 0, img.width // 4, img.height // 4))
+            return img
+
+        self.camera_jpg("IMG_0535", datetime(2021, 4, 26, 12, 24, 28), edit=patch)
+        self.run_tool("--apply")
+        self.assertTrue((self.apr / "IMG_0535.HEIC").exists())
+        self.assertIn("not the same picture as", self.last_log())
+
+    def test_picture_check_sees_colour_local_edits_and_upside_down(self):
+        base = Image.new("RGB", (64, 64), (120, 100, 90))
+        base.paste((123, 103, 93), (0, 0, 64, 32))           # low contrast, brighter top
+        grey = base.convert("L").convert("RGB")
+        local = base.copy()
+        local.paste((200, 100, 90), (0, 0, 8, 8))
+        plan = fix_final.Plan()
+        plan.Image = Image
+        self.out.mkdir(parents=True, exist_ok=True)
+        names = {"base": base, "grey": grey, "local": local, "turned": base.transpose(Image.Transpose.ROTATE_180)}
+        for name, img in names.items():
+            img.save(self.out / f"{name}.png")
+        path = {name: str(self.out / f"{name}.png") for name in names}
+        self.assertTrue(fix_final.same_picture(plan, "B", path["base"], path["base"]))
+        for name in ("grey", "local", "turned"):
+            self.assertFalse(fix_final.same_picture(plan, "B", path["base"], path[name]), name)
+        self.assertTrue(fix_final.same_picture(plan, "B", path["base"], path["turned"], orientation=3))
+        self.assertIn("upside down", plan.skips[-1][2])
+
     def test_two_heics_with_different_exif_for_one_jpg_use_neither(self):
         jpg = self.backup / "2022" / "10_October" / "Y" / "IMG_0012.jpg"
         write_heic(self.heic / "a" / "IMG_0012.HEIC", datetime(2022, 10, 1, 9, 0, 0))
