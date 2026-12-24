@@ -1,11 +1,13 @@
 """Configuration: defaults, the TOML file, and command-line overrides."""
 from __future__ import annotations
 
+import os
 import tomllib
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 INTERNAL_DIR = ".ibackup"
+OLD_INTERNAL_DIR = ".ibackup-v0"   # another tool's index, kept by `adopt`
 MEDIA_KINDS = ("photo", "screenshot", "video", "sidecar")
 DB_NAME = "index.db"
 CONFIG_NAME = "config.toml"
@@ -18,6 +20,8 @@ class Config:
 
     # Layout
     language: str = "ro"
+    capitalize_months: bool = False
+    # Empty: files without a location sit directly in the month folder.
     unknown_place: str = "Fara_locatie"
     video_subdir: str = ""          # empty: videos sit next to photos
     # "Screenshots" = its own tree at the root; "./Screenshots" = inside the
@@ -25,6 +29,12 @@ class Config:
     screenshot_dir: str = "Screenshots"
     detect_screenshots: bool = True
     rename_with_timestamp: bool = False
+    # The backup was made by another tool: its files are never moved, and new
+    # ones go into its folders where the names match.
+    adopted: bool = False
+
+    # Store HEIC photos as JPG (needs Pillow and pillow-heif).
+    heic_to_jpg: bool = False
 
     # Duplicates
     partial_chunk_kb: int = 64
@@ -51,7 +61,7 @@ class Config:
     include_sidecars: bool = True
     kinds: list[str] | None = None
     skip_dirs: list[str] = field(default_factory=lambda: [
-        INTERNAL_DIR, "$RECYCLE.BIN", "System Volume Information", ".git",
+        INTERNAL_DIR, OLD_INTERNAL_DIR, "$RECYCLE.BIN", "System Volume Information", ".git",
         "@eaDir", ".Trash", ".Trashes",
     ])
 
@@ -102,11 +112,16 @@ class Config:
 _SECTION_KEYS = {
     "organize": {
         "language": "language",
+        "capitalize_months": "capitalize_months",
         "unknown_place": "unknown_place",
         "video_subdir": "video_subdir",
         "screenshot_dir": "screenshot_dir",
         "detect_screenshots": "detect_screenshots",
         "rename_with_timestamp": "rename_with_timestamp",
+        "adopted": "adopted",
+    },
+    "convert": {
+        "heic_to_jpg": "heic_to_jpg",
     },
     "dedup": {
         "partial_chunk_kb": "partial_chunk_kb",
@@ -186,18 +201,27 @@ def write_default_config(cfg: Config) -> Path:
         return path
     path.parent.mkdir(parents=True, exist_ok=True)
     dest_text = str(cfg.dest).replace("\\", "/")
-    path.write_text(
+
+    def flag(value: bool) -> str:
+        return "true" if value else "false"
+
+    text = (
         f'''# iBackup configuration. Every option can also be given on the command line.
 dest = "{dest_text}"
 
 [organize]
-language = "ro"               # language of the month folder names: ro or en
-unknown_place = "Fara_locatie"
+language = "{cfg.language}"               # language of the month folder names: ro or en
+capitalize_months = {flag(cfg.capitalize_months)}     # true => 05_May instead of 05_may
+unknown_place = "{cfg.unknown_place}"  # "" = directly in the month folder
 video_subdir = ""             # e.g. "Video" to keep videos separate
-screenshot_dir = "Screenshots"  # own tree; "./Screenshots" = inside the month;
+screenshot_dir = "{cfg.screenshot_dir}"  # own tree; "./Screenshots" = inside the month;
                                 # "" = file screenshots like ordinary photos
 detect_screenshots = true
 rename_with_timestamp = false # true => 20250114_183042_IMG_0001.heic
+adopted = {flag(cfg.adopted)}               # set by `adopt`: files that were already here never move
+
+[convert]
+heic_to_jpg = {flag(cfg.heic_to_jpg)}           # store HEIC as JPG (needs pillow and pillow-heif)
 
 [dedup]
 partial_chunk_kb = 64         # how much we read from the head and tail
@@ -220,13 +244,18 @@ window_hours = 3.0
 
 [include]
 videos = true
-sidecars = true
+sidecars = {flag(cfg.include_sidecars)}
 source_cache = true           # reuse fingerprints for unchanged source files
 
 [safety]
 verify_after_copy = true
 min_free_gb = 1.0             # stop before the backup drive fills up
-''',
-        encoding="utf-8",
-    )
+''')
+    # A half-written config would read as one that is not adopted.
+    temp = path.with_name(path.name + ".part")
+    with temp.open("w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(temp, path)
     return path

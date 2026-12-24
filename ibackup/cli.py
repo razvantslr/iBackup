@@ -9,8 +9,8 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
-from . import __version__, pipeline
-from .config import MEDIA_KINDS, Config, load_config, write_default_config
+from . import __version__, adopt, heic, pipeline
+from .config import MEDIA_KINDS, OLD_INTERNAL_DIR, Config, load_config, write_default_config
 from .db import Database, is_foreign_index
 from .geocode import Geocoder, load_geonames
 from .reporter import Reporter
@@ -43,11 +43,23 @@ def _config_from_args(args) -> Config:
 
 def _refuse_foreign_index(cfg: Config) -> None:
     """Every command with a --dest starts here, before anything is created."""
+    old = cfg.dest / OLD_INTERNAL_DIR
+    if old.exists() and not cfg.adopted:
+        # Without the setting, the old files would be indexed unlocked and moved.
+        raise ValueError(
+            f"{old} shows that this backup was made by another tool and adopted, "
+            f"but the settings in use do not say so (is {cfg.config_path} missing?). "
+            f"Nothing was changed. Run 'adopt --apply' to lock its files again.")
+    if cfg.adopted and is_foreign_index(cfg.db_path):
+        raise ValueError(
+            f"{cfg.db_path} is damaged. Nothing was changed. Move index.db, "
+            f"index.db-wal and index.db-shm out of {cfg.internal_dir} (keep "
+            f"config.toml there), then run 'reindex'.")
     if is_foreign_index(cfg.db_path):
         raise ValueError(
             f"{cfg.db_path} was made by another tool, not by this one, and was "
             f"left untouched (nothing was created or changed in {cfg.dest}). "
-            f"Use a different --dest.")
+            f"Use a different --dest, or take the backup over with 'adopt'.")
 
 
 def _apply_kind_filter(cfg: Config, args) -> None:
@@ -135,6 +147,42 @@ def cmd_init(args) -> int:
     return 0
 
 
+def cmd_adopt(args) -> int:
+    # Not _config_from_args: that refuses another tool's index.
+    cfg = load_config(dest=Path(args.dest) if args.dest else None,
+                      config_file=Path(args.config) if args.config else None)
+    fresh = adopt.check(cfg)
+    if fresh or not cfg.adopted:
+        cfg = adopt.settings_for(cfg.dest)
+    before = adopt.snapshot(cfg.dest)
+    old = cfg.dest / OLD_INTERNAL_DIR
+    if not args.apply:
+        print(f"{cfg.dest}: {len(before)} files made by another tool.")
+        if fresh:
+            print(f"  would rename {cfg.internal_dir} to {old.name}")
+        print("  would index every file and lock it in place; no file is moved")
+        print("Nothing was changed. Run again with --apply to do it.")
+        return 0
+    if cfg.heic_to_jpg:
+        heic.load_heif()  # imports will need it: say so before changing anything
+    if fresh:
+        adopt.rename_old_index(cfg)
+    report = _reporter(cfg, args, "adopt")
+    try:
+        report.info(f"Old index: {old}" + ("" if fresh else " (continuing)"))
+        stats = adopt.take_over(cfg, build_geocoder(cfg, report), report, before)
+        report.summary("Adopted:", stats)
+        report.info(f"Log: {report.log_path}")
+        return 1 if stats["changed while adopting"] or stats["unreadable"] else 0
+    except Exception as exc:
+        report.error(f"{type(exc).__name__}: {exc}")
+        report.log_only(traceback.format_exc().rstrip())
+        report.info("Run the same command again to continue.")
+        return 2
+    finally:
+        report.close()
+
+
 def cmd_import(args) -> int:
     cfg = _config_from_args(args)
     cfg.internal_dir.mkdir(parents=True, exist_ok=True)
@@ -146,11 +194,16 @@ def cmd_import(args) -> int:
         f"video_subdir={cfg.video_subdir!r}, "
         f"detect_screenshots={cfg.detect_screenshots}, "
         f"geo_radius_km={cfg.geo_radius_km}, geo_prefer={cfg.geo_prefer!r}, "
+        f"heic_to_jpg={cfg.heic_to_jpg}, adopted={cfg.adopted}, "
         f"infer_enabled={cfg.infer_enabled}, verify_after_copy={cfg.verify_after_copy}, "
         f"kinds={sorted(cfg.allowed_kinds())}, dry_run={args.dry_run}, "
         f"limit={args.limit}")
     try:
         with Database(cfg.db_path) as db:
+            if cfg.adopted and not db.is_indexed():
+                # An empty or partial index would copy in again what is already here.
+                raise ValueError("the index does not cover the whole backup yet. "
+                                 "Run 'reindex' first; nothing was copied.")
             geo = build_geocoder(cfg, report)
             source = build_source(args.source, cfg)
             report.info(f"Free space on the backup drive: "
@@ -271,7 +324,7 @@ def cmd_reindex(args) -> int:
             geo = build_geocoder(cfg, report)
             stats = pipeline.reindex(cfg, db, geo, report)
         report.summary("Reindex:", stats)
-        return 0
+        return 1 if stats["unreadable"] else 0
     finally:
         report.close()
 
@@ -340,6 +393,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("init", help="prepare a new backup (config + index)")
     p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser("adopt", help="take over a backup made by another tool, "
+                                     "without moving its files")
+    p.add_argument("--apply", action="store_true",
+                   help="do it (default: only say what would happen)")
+    p.set_defaults(func=cmd_adopt)
 
     p = sub.add_parser("import", help="copy from a source into the backup")
     p.add_argument("--source", required=True,
@@ -419,7 +478,7 @@ def main(argv=None) -> int:
         print("\nInterrupted. What was backed up so far is valid; rerun any time.",
               file=sys.stderr)
         return 130
-    except ValueError as exc:
+    except (ValueError, heic.HeicUnavailable) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 

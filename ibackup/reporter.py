@@ -17,6 +17,7 @@ class Reporter:
         self.started = time.monotonic()
         self._last_progress = 0.0
         self._log = None
+        self.log_path = log_path
         if log_path is not None:
             log_path.parent.mkdir(parents=True, exist_ok=True)
             self._log = log_path.open("a", encoding="utf-8")
@@ -84,6 +85,9 @@ class Reporter:
         "scanned": "files seen in the source",
         "imported": "copied into the backup",
         "duplicates": "duplicates skipped",
+        "converted": "of which HEIC converted to JPG",
+        "already_converted": "HEIC already in the backup as JPG",
+        "undated_jpgs": "of which JPGs without a date (see the log)",
         "filtered": "skipped by the media type filter",
         "companions": "of which paired files (Live Photo / .AAE)",
         "no_exif_date": "no date in metadata (used filename/mtime)",

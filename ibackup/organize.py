@@ -12,6 +12,8 @@ NO_DATE_FOLDER = "fara_data"
 
 def place_folder(place: str | None, cfg: Config) -> str:
     if not place:
+        if not cfg.unknown_place:
+            return ""
         return sanitize_component(cfg.unknown_place, fallback="Fara_locatie")
     return sanitize_component(place, fallback=cfg.unknown_place)
 
@@ -35,7 +37,8 @@ def date_parts(taken_at: datetime | None, cfg: Config) -> list[str]:
     """The time half of a path: ['2025', '01_ianuarie'], or the no-date folder."""
     if taken_at is None:
         return [NO_DATE_FOLDER]
-    return [f"{taken_at.year:04d}", month_folder(taken_at.month, cfg.language)]
+    return [f"{taken_at.year:04d}", month_folder(taken_at.month, cfg.language,
+                                                   cfg.capitalize_months)]
 
 
 def dest_dir(taken_at: datetime | None, place: str | None, kind: str,
@@ -55,10 +58,26 @@ def dest_dir(taken_at: datetime | None, place: str | None, kind: str,
         root = sanitize_component(spec, fallback="Screenshots")
         return PurePosixPath(root, *date_parts(taken_at, cfg))
 
-    parts = [*date_parts(taken_at, cfg), place_folder(place, cfg)]
+    parts = date_parts(taken_at, cfg)
+    folder = place_folder(place, cfg)
+    if folder:
+        parts.append(_folder_in_use(parts, folder, cfg) if cfg.adopted else folder)
     if kind == "video" and cfg.video_subdir:
         parts.append(sanitize_component(cfg.video_subdir, fallback="Video"))
     return PurePosixPath(*parts)
+
+
+def _folder_in_use(month: list[str], folder: str, cfg: Config) -> str:
+    """The other tool wrote `Vila Nova` where we write `Vila_Nova`:
+    use its folder when this month has one."""
+    base = cfg.dest.joinpath(*month)
+    if (base / folder).is_dir() or not base.is_dir():
+        return folder
+    for entry in sorted(base.iterdir()):
+        if (entry.is_dir()
+                and sanitize_component(entry.name).lower() == folder.lower()):
+            return entry.name
+    return folder
 
 
 def dest_relpath(name: str, taken_at: datetime | None, place: str | None,

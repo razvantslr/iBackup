@@ -12,6 +12,7 @@ dependencies = []
 [project.optional-dependencies]
 iphone-afc = ["pymobiledevice3>=4.0"]
 iphone-mtp = ["pywin32>=306"]
+heic = ["pillow>=11", "pillow-heif>=1.0"]
 
 [project.scripts]
 ibackup = "ibackup.cli:main"

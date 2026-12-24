@@ -65,6 +65,18 @@ CREATE TABLE IF NOT EXISTS duplicates (
     seen_at          TEXT
 );
 
+-- The HEIC files a converted JPG (or an already converted one) stands for.
+CREATE TABLE IF NOT EXISTS heic_origins (
+    size        INTEGER NOT NULL,
+    partial_md5 TEXT    NOT NULL,
+    full_md5    TEXT    NOT NULL,
+    media_id    INTEGER NOT NULL,
+    source_ref  TEXT,
+    PRIMARY KEY (size, partial_md5, full_md5)
+);
+
+CREATE INDEX IF NOT EXISTS idx_media_filename    ON media(filename COLLATE NOCASE);
+
 CREATE TABLE IF NOT EXISTS source_cache (
     source_kind TEXT    NOT NULL,
     source_ref  TEXT    NOT NULL,
@@ -104,15 +116,13 @@ CREATE TABLE IF NOT EXISTS errors (
 """
 
 
-def is_foreign_index(path: Path) -> bool:
-    """True if `path` is a database that another tool made (tables, no schema_info).
+OLD_INDEX = "old-index"   # place_cache.source of the names `adopt` brought over
 
-    Opening a WAL database in place writes a -shm file even read-only, so the
-    schema is read from a temporary copy of the file and its -wal.
-    """
-    path = Path(path)
-    if not path.is_file():
-        return False
+
+@contextmanager
+def _temporary_copy(path: Path):
+    """A connection to a copy of `path` and its -wal: opening a WAL database in
+    place writes a -shm file even read-only."""
     with tempfile.TemporaryDirectory(prefix="ibackup-check-") as tmp:
         copy = Path(tmp) / "index.db"
         shutil.copyfile(path, copy)
@@ -121,14 +131,47 @@ def is_foreign_index(path: Path) -> bool:
             shutil.copyfile(wal, Path(tmp) / "index.db-wal")
         conn = sqlite3.connect(str(copy))
         try:
-            names = {row[0] for row in conn.execute(
+            yield conn
+        finally:
+            conn.close()
+
+
+def table_names(path: Path) -> set[str] | None:
+    """The tables of a database, or None if it cannot be read as one."""
+    with _temporary_copy(Path(path)) as conn:
+        try:
+            return {row[0] for row in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' "
                 "AND name NOT LIKE 'sqlite_%'")}
         except sqlite3.DatabaseError:
-            return True
-        finally:
-            conn.close()
-    return bool(names) and "schema_info" not in names
+            return None
+
+
+def is_foreign_index(path: Path) -> bool:
+    """True if `path` is a database that another tool made (tables, no
+    schema_info), or a file that cannot be read as a database."""
+    path = Path(path)
+    if not path.is_file():
+        return False
+    names = table_names(path)
+    return names is None or (bool(names) and "schema_info" not in names)
+
+
+def is_old_tool_index(path: Path) -> bool:
+    """True if `path` is the index of the old tool, the one `adopt` knows."""
+    path = Path(path)
+    return path.is_file() and "media_index" in (table_names(path) or ())
+
+
+def old_locations(path: Path) -> list[tuple[float, float, str]]:
+    """(lat, lon, city) from the old tool's location_cache, if it has one."""
+    with _temporary_copy(Path(path)) as conn:
+        try:
+            return [(lat, lon, city) for lat, lon, city in conn.execute(
+                "SELECT lat_r, lon_r, city FROM location_cache")
+                if city and isinstance(lat, float) and isinstance(lon, float)]
+        except sqlite3.DatabaseError:
+            return []
 
 
 def _now() -> str:
@@ -150,6 +193,15 @@ class Database:
             (str(SCHEMA_VERSION),),
         )
         self.conn.commit()
+
+    def mark_indexed(self) -> None:
+        self.conn.execute("INSERT OR REPLACE INTO schema_info(key, value)"
+                          " VALUES ('indexed', '1')")
+
+    def is_indexed(self) -> bool:
+        """Whether a reindex has gone through the whole backup with this index."""
+        return self.conn.execute(
+            "SELECT 1 FROM schema_info WHERE key = 'indexed'").fetchone() is not None
 
     def close(self) -> None:
         try:
@@ -201,6 +253,31 @@ class Database:
         return list(self.conn.execute(
             "SELECT * FROM media WHERE size = ? AND partial_md5 = ?",
             (size, partial_md5),
+        ))
+
+    def find_by_heic(self, size: int, partial_md5: str) -> list[sqlite3.Row]:
+        """The JPGs that stand for a HEIC with this fingerprint."""
+        return list(self.conn.execute(
+            "SELECT media.*, heic_origins.full_md5 AS heic_md5 FROM heic_origins"
+            " JOIN media ON media.id = heic_origins.media_id"
+            " WHERE heic_origins.size = ? AND heic_origins.partial_md5 = ?",
+            (size, partial_md5),
+        ))
+
+    def add_heic_origin(self, size: int, partial_md5: str, full_md5: str,
+                        media_id: int, source_ref: str) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO heic_origins(size, partial_md5, full_md5,"
+            " media_id, source_ref) VALUES (?, ?, ?, ?, ?)",
+            (size, partial_md5, full_md5, media_id, source_ref),
+        )
+
+    def find_by_filename(self, names: list[str]) -> list[sqlite3.Row]:
+        """Rows with one of these file names, letter case ignored."""
+        marks = ", ".join("?" for _ in names)
+        return list(self.conn.execute(
+            f"SELECT * FROM media WHERE filename COLLATE NOCASE IN ({marks})"
+            " ORDER BY rel_path", names,
         ))
 
     def set_full_md5(self, media_id: int, full_md5: str) -> None:
@@ -297,8 +374,9 @@ class Database:
         return (row["place"], row["source"]) if row else None
 
     def clear_place_cache(self) -> None:
-        """Drop the cached lookups; used when the geocoding settings change."""
-        self.conn.execute("DELETE FROM place_cache")
+        """Drop the cached lookups; used when the geocoding settings change.
+        The names an adopted backup already uses for its folders stay."""
+        self.conn.execute("DELETE FROM place_cache WHERE source != ?", (OLD_INDEX,))
 
     def cache_place(self, lat: float, lon: float, place: str, source: str) -> None:
         self.conn.execute(

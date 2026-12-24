@@ -16,13 +16,14 @@ import os
 import re
 import shutil
 import traceback
+import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
-from . import organize
+from . import heic, organize
 from .config import Config
-from .db import Database
+from .db import OLD_INDEX, Database
 from .geocode import Geocoder
 from .hashing import Fingerprint, file_md5, partial_md5, partial_md5_from_reader
 from .mediameta import MediaMeta, extract, kind_for_name, utc_now
@@ -34,6 +35,13 @@ _PRIMARY_ORDER = {"photo": 0, "video": 1, "sidecar": 2, "other": 3}
 
 # How many files may be copied between two disk-usage checks.
 SPACE_CHECK_EVERY = 50
+
+# source_kind of the files another tool had put in the backup: never moved.
+ADOPTED = "adopted"
+# place_source of a file put next to an adopted one: it stays with it.
+WITH_ADOPTED = "adopted-photo"
+# taken_at_source when only the year/month folder tells the date.
+FOLDER_DATE = "folder"
 
 
 class NotEnoughSpace(RuntimeError):
@@ -67,14 +75,22 @@ class Stats:
     filtered: int = 0
     source_skipped: int = 0
     metadata_errors: int = 0
+    converted: int = 0
+    already_converted: int = 0
+    undated_jpgs: int = 0
 
     def as_dict(self) -> dict:
         return dict(self.__dict__)
 
 
-def pick_primary(group: list[SourceItem]) -> SourceItem:
-    """In a Live Photo the still image leads; the movie and .AAE follow it."""
+def pick_primary(group: list[SourceItem], heic_last: bool = False) -> SourceItem:
+    """In a Live Photo the still image leads; the movie and .AAE follow it.
+
+    `heic_last`: a JPG next to its HEIC goes first, so that the HEIC is then
+    recognised as the same photo instead of being converted.
+    """
     return min(group, key=lambda it: (_PRIMARY_ORDER.get(kind_for_name(it.name), 9),
+                                      heic_last and it.ext in heic.HEIC_EXT,
                                       it.name.lower()))
 
 
@@ -124,6 +140,8 @@ class Importer:
     # --- API ---------------------------------------------------------------
 
     def import_source(self, source: Source) -> Stats:
+        if self.cfg.heic_to_jpg:
+            heic.load_heif()  # fail now rather than at the first HEIC
         mode = "dry-run" if self.dry_run else "import"
         if not self.dry_run:
             self.run_id = self.db.start_run(source.label, str(self.cfg.dest), mode)
@@ -139,6 +157,8 @@ class Importer:
                     self.report.info(f"Stopping at the limit of {self.limit} files.")
                     break
                 self._process_group(source, group)
+                if not self.dry_run:
+                    self.db.conn.commit()  # a killed run keeps what it copied
                 self.report.progress(self.stats.scanned, source.count_hint(),
                                      f"{self.stats.imported} new, "
                                      f"{self.stats.duplicates} duplicates")
@@ -170,7 +190,7 @@ class Importer:
     # --- group -------------------------------------------------------------
 
     def _process_group(self, source: Source, group: list[SourceItem]) -> None:
-        primary = pick_primary(group)
+        primary = pick_primary(group, self.cfg.heic_to_jpg)
         others = [it for it in group if it is not primary]
         group_key = None
         if others:
@@ -266,6 +286,9 @@ class Importer:
     def _find_duplicate(self, item: SourceItem, fp: Fingerprint,
                         local_path: Path | None, source: Source):
         """The indexed row with the same content, or None."""
+        row = self._find_converted(item, fp, local_path, source)
+        if row is not None:
+            return row
         if self.dry_run:
             seen = self._dry_seen.get(fp.as_key())
             if seen is not None:
@@ -304,6 +327,57 @@ class Importer:
                 return row
         return None  # same partial fingerprint, different content: not a duplicate
 
+    def _find_converted(self, item: SourceItem, fp: Fingerprint,
+                        local_path: Path | None, source: Source):
+        """The JPG made earlier from this exact HEIC, or None."""
+        rows = self.db.find_by_heic(fp.size, fp.partial_md5)
+        if not rows:
+            return None
+        if local_path is not None:
+            candidate_md5 = file_md5(local_path)
+        elif self.cfg.strict_remote_dedup and not self.dry_run:
+            with source.localize(item, self.cfg.staging_dir) as local:
+                candidate_md5 = file_md5(local.path)
+        else:
+            return rows[0]
+        return next((row for row in rows if row["heic_md5"] == candidate_md5), None)
+
+    def _find_same_photo(self, item: SourceItem, path: Path, meta: MediaMeta):
+        """The JPG another tool, or the phone, already made of this HEIC.
+
+        Same name, same EXIF date (or, for a JPG that lost its date, the same
+        month folder) and the same picture at the same size. Anything less is
+        imported: a copy too many is better than a photo lost.
+        """
+        if not meta.taken_at_source.startswith("exif"):
+            return None
+        stems = [item.stem] + [f"{item.stem}_{i}" for i in range(1, 10)]
+        names = [stem + ext for stem in stems for ext in (".jpg", ".jpeg")]
+        for row in self.db.find_by_filename(names):
+            taken = _parse_taken(row["taken_at"])
+            if taken is None:
+                continue
+            if (row["taken_at_source"] or "").startswith("exif"):
+                if taken != meta.taken_at:
+                    continue
+            elif (taken.year, taken.month) != (meta.taken_at.year, meta.taken_at.month):
+                continue
+            if heic.same_picture(path, self.cfg.dest / row["rel_path"]):
+                return row
+        return None
+
+    def _edited_original(self, item: SourceItem, meta: MediaMeta):
+        """For an iPhone edit, IMG_E1234: the row of IMG_1234 taken at the same moment."""
+        match = re.fullmatch(r"IMG_E(\d+)", item.stem, re.IGNORECASE)
+        if not match or not meta.taken_at_source.startswith("exif"):
+            return None
+        names = [f"IMG_{match.group(1)}{ext}" for ext in (".jpg", ".jpeg", ".png")]
+        for row in self.db.find_by_filename(names):
+            if (row["taken_at_source"] or "").startswith("exif") \
+                    and _parse_taken(row["taken_at"]) == meta.taken_at:
+                return row
+        return None
+
     def _on_duplicate(self, item: SourceItem, fp: Fingerprint, row) -> Anchor | None:
         self.stats.duplicates += 1
         self.report.detail(f"duplicate: {_source_path(item)} -> {row['rel_path']}")
@@ -326,10 +400,13 @@ class Importer:
             except ValueError:
                 taken = None
         get = row.get if isinstance(row, dict) else row.__getitem__
+        if get("taken_at_source") == FOLDER_DATE:
+            taken = None  # the month is known, the day is not
         return Anchor(
             dest_dir=path.parent, stem=path.stem, taken_at=taken,
             place=get("place") or self.unknown_place,
-            place_source=get("place_source") or "",
+            place_source=(WITH_ADOPTED if get("source_kind") == ADOPTED
+                          else get("place_source") or ""),
             lat=get("lat"), lon=get("lon"), gps_source=get("gps_source") or "",
         )
 
@@ -366,6 +443,23 @@ class Importer:
             meta.taken_at = datetime.fromtimestamp(item.mtime)
             meta.taken_at_source = "source-mtime"
 
+        name, convert = item.name, False
+        if self.cfg.heic_to_jpg and item.ext in heic.HEIC_EXT | {".jpg", ".jpeg"}:
+            content = heic.content_kind(local.path)
+            if content == "heif":
+                self._check_fetched(item, local.path, fp)
+                same = self._find_same_photo(item, local.path, meta)
+                if same is not None:
+                    return self._on_same_photo(item, local.path, fp, same)
+                name, convert = item.stem + ".jpg", True
+            elif item.ext in heic.HEIC_EXT:
+                if content is None:
+                    raise ValueError("named HEIC, but the content is neither HEIC, "
+                                     "JPG nor PNG; not imported")
+                name = item.stem + {"jpeg": ".jpg", "png": ".png"}[content]
+
+        edited = self._edited_original(item, meta) if self.cfg.adopted else None
+
         if anchor is not None:
             # Paired files go next to their photo, carrying the same data.
             taken_at = anchor.taken_at or meta.taken_at
@@ -374,6 +468,13 @@ class Importer:
             gps_source = meta.gps_source or anchor.gps_source
             rel_dir = anchor.dest_dir
             stem_override = anchor.stem
+        elif edited is not None:
+            taken_at = meta.taken_at
+            lat, lon, gps_source = meta.lat, meta.lon, meta.gps_source
+            place = edited["place"] or self.unknown_place
+            place_source = WITH_ADOPTED if _is_locked(edited) else edited["place_source"]
+            rel_dir = PurePosixPath(edited["rel_path"]).parent
+            stem_override = None
         else:
             taken_at = meta.taken_at
             lat, lon, gps_source = meta.lat, meta.lon, meta.gps_source
@@ -389,7 +490,7 @@ class Importer:
             if lat is None:
                 self.stats.no_gps += 1
 
-        filename = organize.target_filename(item.name, taken_at, self.cfg, stem_override)
+        filename = organize.target_filename(name, taken_at, self.cfg, stem_override)
         dest_abs = unique_path(self.cfg.dest / rel_dir / filename, self._taken)
         rel_final = dest_abs.relative_to(self.cfg.dest).as_posix()
         self._taken.add(str(dest_abs).lower())
@@ -401,20 +502,28 @@ class Importer:
                f"place {place} ({place_source or 'no GPS'})")
         if anchor is not None:
             why += "; paired with its photo"
+        if convert:
+            why += "; HEIC converted to JPG"
 
         if self.dry_run:
             self.stats.imported += 1
             self.stats.bytes_copied += fp.size
+            self.stats.converted += convert
             self._dry_seen[fp.as_key()] = rel_final
             self.report.detail(f"would copy: {_source_path(item)} -> {rel_final} [{why}]")
         else:
-            self._ensure_space(fp.size)
-            self._place_file(local, dest_abs, fp, item)
+            stored, stored_fp = local, fp
+            if convert:
+                heic_md5 = file_md5(local.path)
+                stored, stored_fp = self._to_jpg(local)
+            self._ensure_space(stored_fp.size)
+            self._place_file(stored, dest_abs, stored_fp, item)
             self.stats.imported += 1
-            self.stats.bytes_copied += fp.size
+            self.stats.converted += convert
+            self.stats.bytes_copied += stored_fp.size
             self.report.detail(f"copied: {_source_path(item)} -> {rel_final} [{why}]")
             media_id = self.db.insert_media(
-                size=fp.size, partial_md5=fp.partial_md5, full_md5=None,
+                size=stored_fp.size, partial_md5=stored_fp.partial_md5, full_md5=None,
                 rel_path=rel_final, filename=dest_abs.name, kind=meta.kind,
                 taken_at=taken_at.isoformat() if taken_at else None,
                 taken_at_source=meta.taken_at_source, lat=lat, lon=lon,
@@ -424,6 +533,9 @@ class Importer:
                 source_kind=item.kind, source_ref=item.ref,
                 source_name=item.name, imported_at=utc_now(), run_id=self.run_id,
             )
+            if convert:
+                self.db.add_heic_origin(fp.size, fp.partial_md5, heic_md5,
+                                        media_id, item.ref)
             self._remember(item, fp, media_id)
 
         return Anchor(
@@ -431,6 +543,35 @@ class Importer:
             stem=PurePosixPath(rel_final).stem, taken_at=taken_at, place=place,
             place_source=place_source, lat=lat, lon=lon, gps_source=gps_source,
         )
+
+    def _on_same_photo(self, item: SourceItem, path: Path, fp: Fingerprint,
+                       row) -> Anchor | None:
+        self.stats.already_converted += 1
+        if not (row["taken_at_source"] or "").startswith("exif"):
+            self.stats.undated_jpgs += 1
+            self.report.detail(f"JPG without a date, its HEIC has it: "
+                               f"{row['rel_path']} <- {item.ref}")
+        if not self.dry_run:
+            self.db.add_heic_origin(fp.size, fp.partial_md5, file_md5(path),
+                                    int(row["id"]), item.ref)
+        return self._on_duplicate(item, fp, row)
+
+    def _check_fetched(self, item: SourceItem, path: Path, fp: Fingerprint) -> None:
+        """_place_file checks a copy against the source; a converted file can
+        only be checked before the conversion."""
+        size = path.stat().st_size
+        check = partial_md5(path, size, self.cfg.partial_chunk)
+        if size != fp.size or check != fp.partial_md5:
+            raise IOError(f"{item.name} was not read whole from the source: "
+                          f"{size} bytes vs {fp.size} expected")
+
+    def _to_jpg(self, local: Localized) -> tuple[Localized, Fingerprint]:
+        """Convert into staging; _place_file then moves it like a phone's file."""
+        temp = self.cfg.staging_dir / f"{uuid.uuid4().hex}.jpg"
+        data = heic.to_jpg(local.path)
+        temp.write_bytes(data)
+        return (Localized(path=temp, is_temp=True),
+                Fingerprint(len(data), partial_md5(temp, len(data), self.cfg.partial_chunk)))
 
     def _place_file(self, local: Localized, dest_abs: Path, fp: Fingerprint,
                     item: SourceItem) -> None:
@@ -443,7 +584,13 @@ class Importer:
             os.replace(local.path, temp)   # staging is on the same volume: instant
             local.claimed = True
         else:
-            shutil.copy2(local.path, temp)
+            shutil.copyfile(local.path, temp)
+        # On disk before the index says so: after a power cut the next run would
+        # otherwise call the source a duplicate of a file that is not there.
+        with temp.open("rb+") as fh:
+            os.fsync(fh.fileno())
+        if not local.claimed:
+            shutil.copystat(local.path, temp)
 
         if self.cfg.verify_after_copy:
             written = temp.stat().st_size
@@ -493,10 +640,9 @@ class Importer:
         if lat is None or lon is None:
             return self.unknown_place, ""
         key = self.geo.cluster_key(lat, lon)
-        if not self.dry_run:
-            cached = self.db.cached_place(key[0], key[1])
-            if cached:
-                return cached
+        cached = self.db.cached_place(key[0], key[1])
+        if cached:
+            return cached
         name, source = self.geo.place_name(lat, lon)
         folder = organize.place_folder(name, self.cfg)
         if not self.dry_run:
@@ -533,6 +679,8 @@ def _relocate_file(cfg: Config, report: Reporter, row, new_rel: PurePosixPath,
     file was not where the index said it would be, and the caller should count
     that as missing and leave the row alone.
     """
+    if _is_locked(row):
+        raise ValueError(f"files of an adopted backup never move: {row['rel_path']}")
     old_abs = cfg.dest / row["rel_path"]
     if not old_abs.is_file():
         report.warn(f"missing from the backup: {row['rel_path']}")
@@ -545,6 +693,10 @@ def _relocate_file(cfg: Config, report: Reporter, row, new_rel: PurePosixPath,
         os.replace(old_abs, new_abs)
         _prune_empty(old_abs.parent, cfg.dest)
     return rel_final
+
+
+def _is_locked(row) -> bool:
+    return row["source_kind"] == ADOPTED or row["place_source"] == WITH_ADOPTED
 
 
 def infer_locations(cfg: Config, db: Database, report: Reporter,
@@ -561,6 +713,8 @@ def infer_locations(cfg: Config, db: Database, report: Reporter,
     moved = 0
     reserved: set[str] = set()
     for row in rows:
+        if _is_locked(row):
+            continue
         # Screenshots are filed by kind, not by place, so a guessed location
         # would not change where they live - and a screenshot taken during a
         # trip is not evidence of anything anyway.
@@ -629,6 +783,8 @@ def reorganize(cfg: Config, db: Database, report: Reporter,
     reserved: set[str] = set()
     for row in db.iter_media():
         stats["checked"] += 1
+        if _is_locked(row):
+            continue
         taken = _parse_taken(row["taken_at"])
         new_dir = organize.dest_dir(taken, row["place"], row["kind"], cfg)
         new_rel = new_dir / row["filename"]
@@ -669,13 +825,19 @@ def regeocode(cfg: Config, db: Database, geocoder: Geocoder, report: Reporter,
     for row in db.iter_media():
         stats["checked"] += 1
         lat, lon = row["lat"], row["lon"]
+        if _is_locked(row):
+            continue
         if lat is None or lon is None:
             continue
 
         key = geocoder.cluster_key(lat, lon)
         if key not in resolved:
-            name, source = geocoder.place_name(lat, lon)
-            resolved[key] = (organize.place_folder(name, cfg), source)
+            cached = db.cached_place(key[0], key[1])
+            if cached and cached[1] == OLD_INDEX:
+                resolved[key] = cached
+            else:
+                name, source = geocoder.place_name(lat, lon)
+                resolved[key] = (organize.place_folder(name, cfg), source)
             if not dry_run:
                 db.cache_place(key[0], key[1], *resolved[key])
         place, place_source = resolved[key]
@@ -747,15 +909,29 @@ def _place_from_layout(rel: str, kind: str, cfg: Config) -> str | None:
     return None
 
 
+def _date_from_layout(rel: str) -> datetime | None:
+    """The first of the month for a file under <year>/<month>_<name>/."""
+    match = re.match(r"(\d{4})/(0[1-9]|1[0-2])_", rel)
+    return datetime(int(match.group(1)), int(match.group(2)), 1) if match else None
+
+
 def reindex(cfg: Config, db: Database, geocoder: Geocoder, report: Reporter) -> dict:
     """Rebuild the index from the files already sitting in the backup.
 
     Useful if index.db is lost: nothing is moved, the tree is only re-read.
+    In an adopted backup every file found this way is locked: once the index is
+    lost, nothing else tells the old files from the ones we imported.
     """
-    stats = {"seen": 0, "added": 0, "already": 0}
+    stats = {"seen": 0, "added": 0, "already": 0, "unreadable": 0}
     root = cfg.dest
     skip = {d.lower() for d in cfg.skip_dirs}
-    for dirpath, dirnames, filenames in os.walk(root):
+
+    def unreadable(what, exc: OSError) -> None:
+        stats["unreadable"] += 1
+        report.error(f"not indexed: {what}: {exc}")
+
+    for dirpath, dirnames, filenames in os.walk(
+            root, onerror=lambda exc: unreadable(exc.filename, exc)):
         dirnames[:] = [d for d in dirnames if d.lower() not in skip]
         for name in sorted(filenames):
             if name.endswith(".part"):
@@ -769,10 +945,15 @@ def reindex(cfg: Config, db: Database, geocoder: Geocoder, report: Reporter) -> 
             try:
                 size = full.stat().st_size
                 fp = Fingerprint(size, partial_md5(full, size, cfg.partial_chunk))
-                meta = extract(full, logical_path=PurePosixPath(rel))
+                # The other tool set file times to the day it ran.
+                meta = extract(full, logical_path=PurePosixPath(rel),
+                               use_mtime=not cfg.adopted)
             except OSError as exc:
-                report.warn(f"{rel}: {exc}")
+                unreadable(rel, exc)
                 continue
+            if meta.taken_at is None and cfg.adopted:
+                meta.taken_at = _date_from_layout(rel)
+                meta.taken_at_source = FOLDER_DATE if meta.taken_at else ""
             place = _place_from_layout(rel, meta.kind, cfg)
             db.insert_media(
                 size=fp.size, partial_md5=fp.partial_md5, full_md5=None,
@@ -781,10 +962,14 @@ def reindex(cfg: Config, db: Database, geocoder: Geocoder, report: Reporter) -> 
                 taken_at_source=meta.taken_at_source, lat=meta.lat, lon=meta.lon,
                 gps_source=meta.gps_source, place=place, place_source="reindex",
                 camera_make=meta.make, camera_model=meta.model, group_key=None,
-                companion_of=None, source_kind="reindex", source_ref=rel,
+                companion_of=None,
+                source_kind=ADOPTED if cfg.adopted else "reindex", source_ref=rel,
                 source_name=name, imported_at=utc_now(), run_id=None,
             )
             stats["added"] += 1
+            if stats["added"] % 500 == 0:
+                db.conn.commit()  # an interrupted reindex continues from here
             report.progress(stats["seen"], None, "reindexed")
+    db.mark_indexed()
     db.conn.commit()
     return stats

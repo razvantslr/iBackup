@@ -82,9 +82,9 @@ def sanitize_filename(name: str, fallback: str = "file") -> str:
     return f"{stem}{ext}"
 
 
-def month_folder(month: int, language: str = "ro") -> str:
-    names = MONTHS.get(language, MONTHS["ro"])
-    return f"{month:02d}_{names[month]}"
+def month_folder(month: int, language: str = "ro", capitalize: bool = False) -> str:
+    name = MONTHS.get(language, MONTHS["ro"])[month]
+    return f"{month:02d}_{name.capitalize() if capitalize else name}"
 
 
 def unique_path(path: Path, taken: set[str] | None = None) -> Path:

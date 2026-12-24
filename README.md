@@ -34,6 +34,7 @@ or edit the config for English ones.
     app from the Microsoft Store (or iTunes) for the USB driver;
   - `pip install pywin32` — the MTP route, which works with the driver Windows
     already ships.
+- To store HEIC photos as JPG: `pip install pillow pillow-heif`.
 
 ## Quick start
 
@@ -54,6 +55,7 @@ After `init` the path is stored in `config.toml`, so from elsewhere you can pass
 | Command | What it does |
 |---|---|
 | `init` | Create the structure, `config.toml` and an empty index. |
+| `adopt` | Take over a backup made by another tool, without moving its files. |
 | `scan --source X` | Dry run: say what would be copied; copies nothing, only writes a log. |
 | `import --source X` | Copy for real. `X` = a folder, `iphone`, `iphone:afc`, `iphone:mtp`. |
 | `devices` | Which ways of reaching the phone are available right now. |
@@ -122,7 +124,8 @@ drive fills up (`safety.min_free_gb`, default 1 GB).
 ## What it does not do
 
 - **It never deletes anything**, on the phone or in the source folders.
-- It does not modify files - they are copied byte for byte.
+- It does not modify files - they are copied byte for byte, unless you turn on
+  `heic_to_jpg`, which stores a JPG instead of the HEIC.
 - It sends nothing over the internet. The one exception is
   `geonames --download`, which you start yourself.
 
@@ -135,12 +138,17 @@ dest = "E:/Backup/Photos"
 
 [organize]
 language = "ro"                 # month folder names: ro or en
+capitalize_months = false       # true => 05_May instead of 05_may
 unknown_place = "Fara_locatie"
 video_subdir = ""               # e.g. "Video" to keep videos separate
 screenshot_dir = "Screenshots"  # own tree; "./Screenshots" = inside the month;
                                 # "" = file screenshots like ordinary photos
 detect_screenshots = true
 rename_with_timestamp = false   # true => 20250114_183042_IMG_0001.heic
+adopted = false                 # set by `adopt`
+
+[convert]
+heic_to_jpg = false             # store HEIC as JPG
 
 [dedup]
 partial_chunk_kb = 64
@@ -179,6 +187,34 @@ written into the index once, at import time, so installing the GeoNames dataset,
 widening `radius_km` or adding an alias only affects future imports until you run
 it. `regeocode` recomputes every location from the coordinates already in the
 index and moves whatever changed.
+
+## Taking over a backup made by another tool
+
+`adopt` is for a backup that already has a `.ibackup/index.db` written by another
+tool. Without `--apply` it only says what it would do. With it:
+
+1. the old `.ibackup` is renamed to `.ibackup-v0` and kept whole. Do not delete it:
+   it is also the sign that this backup has files that must not move;
+2. a new config and index are written, with the layout that backup already has
+   (`05_May`, no folder for unknown places, screenshots among the photos);
+3. every file is indexed and locked: no command moves it, now or later. If the
+   index is lost, `reindex` locks everything it finds.
+
+New photos go into the folders already there (`Vila Nova`, not
+`Vila_Nova`), and place names come from the old index where it has them.
+If the new `.ibackup` is lost, every command stops until you run `adopt --apply`
+again, which locks everything it finds. To undo, delete the new `.ibackup` and
+rename `.ibackup-v0` back.
+
+## HEIC stored as JPG
+
+With `heic_to_jpg = true` a HEIC is written as a JPG (quality 95) with the same
+date, GPS and upright pixels. The index remembers the HEIC's fingerprint, so it is
+converted once. A HEIC is skipped when the backup already has its JPG: same name,
+same EXIF date (for a JPG without a date: the same month folder), same size and
+the same picture. In any doubt it is imported. `scan` converts nothing, so its
+total is the size of the HEICs (the JPGs are larger), and a HEIC that lies next to
+its own new JPG shows as one more copy.
 
 ## iPhone: read this first
 
