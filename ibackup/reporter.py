@@ -88,6 +88,8 @@ class Reporter:
         "converted": "of which HEIC converted to JPG",
         "already_converted": "HEIC already in the backup as JPG",
         "undated_jpgs": "of which JPGs without a date (see the log)",
+        "dates_restored": "of which got their date back from the HEIC",
+        "restore_failed": "of which could not get it (see errors)",
         "filtered": "skipped by the media type filter",
         "companions": "of which paired files (Live Photo / .AAE)",
         "no_exif_date": "no date in metadata (used filename/mtime)",

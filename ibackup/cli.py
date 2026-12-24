@@ -41,6 +41,13 @@ def _config_from_args(args) -> Config:
     return cfg
 
 
+def _add_restore_dates(p) -> None:
+    p.add_argument("--restore-dates", metavar="FOLDER",
+                   help="when a HEIC matches an adopted JPG that lost its date, copy "
+                        "the HEIC's EXIF (date, GPS) into it; the JPG as it was is "
+                        "kept in FOLDER")
+
+
 def _refuse_foreign_index(cfg: Config) -> None:
     """Every command with a --dest starts here, before anything is created."""
     old = cfg.dest / OLD_INTERNAL_DIR
@@ -183,6 +190,17 @@ def cmd_adopt(args) -> int:
         report.close()
 
 
+def _restore_folder(cfg: Config, args) -> Path | None:
+    if not args.restore_dates:
+        return None
+    if not (cfg.adopted and cfg.heic_to_jpg):
+        raise ValueError("--restore-dates is for a backup taken over with 'adopt'.")
+    aside, dest = Path(args.restore_dates).resolve(), cfg.dest.resolve()
+    if aside == dest or dest in aside.parents or aside in dest.parents:
+        raise ValueError(f"The folder for --restore-dates must be outside the backup: {aside}")
+    return aside
+
+
 def cmd_import(args) -> int:
     cfg = _config_from_args(args)
     cfg.internal_dir.mkdir(parents=True, exist_ok=True)
@@ -204,12 +222,14 @@ def cmd_import(args) -> int:
                 # An empty or partial index would copy in again what is already here.
                 raise ValueError("the index does not cover the whole backup yet. "
                                  "Run 'reindex' first; nothing was copied.")
+            aside = _restore_folder(cfg, args)
             geo = build_geocoder(cfg, report)
             source = build_source(args.source, cfg)
             report.info(f"Free space on the backup drive: "
                         f"{human_size(free_space(cfg.dest))}")
             importer = pipeline.Importer(cfg, db, geo, report,
-                                         dry_run=args.dry_run, limit=args.limit)
+                                         dry_run=args.dry_run, limit=args.limit,
+                                         restore_aside=aside)
             try:
                 stats = importer.import_source(source)
             finally:
@@ -418,6 +438,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_kind_filters(p)
     p.set_defaults(func=cmd_import)
 
+    _add_restore_dates(p)
+
     p = sub.add_parser("scan", help="same as 'import --dry-run'")
     p.add_argument("--source", required=True)
     p.add_argument("--limit", type=int)
@@ -425,6 +447,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--radius-km", type=float)
     _add_kind_filters(p)
     p.set_defaults(func=cmd_import, dry_run=True, no_infer=True, strict_dedup=False)
+
+    _add_restore_dates(p)
 
     p = sub.add_parser("devices", help="which iPhones are visible over USB")
     p.set_defaults(func=cmd_devices)

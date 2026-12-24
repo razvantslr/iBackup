@@ -216,6 +216,12 @@ the same picture. In any doubt it is imported. `scan` converts nothing, so its
 total is the size of the HEICs (the JPGs are larger), and a HEIC that lies next to
 its own new JPG shows as one more copy.
 
+JPGs that another tool made usually lost their date and GPS. With
+`--restore-dates FOLDER`, an `import` that meets the HEIC of such a JPG copies the
+HEIC's EXIF into it. The picture data stays byte for byte the same, the file stays
+where it is, and the JPG as it was is kept in `FOLDER`, which must be outside the
+backup.
+
 ## iPhone: read this first
 
 - **Unlock the phone** and accept *Trust This Computer* on first connection.

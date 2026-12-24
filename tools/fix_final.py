@@ -35,12 +35,10 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
-import hashlib
 import os
 import platform
 import re
 import shutil
-import struct
 import time
 from collections import Counter
 from datetime import datetime
@@ -53,6 +51,8 @@ from inspect_backup import fs_path, plain                    # noqa: E402
 from measure_final import jpeg_segments, say                 # noqa: E402
 from verify_backup import inside, safe_name, section, write_text  # noqa: E402
 from ibackup import exif, heic, isobmff                      # noqa: E402
+from ibackup.exifcopy import (MAX_APP1, TMP_SUFFIX, add_exif, app1_for,  # noqa: E402
+                              copy_aside, insert_point, write_atomic)
 from ibackup.heic import (SAME_CELL_MAX, SAME_PICTURE_MAX, Refused,  # noqa: E402
                           convert_bytes, heic_meta, patch_orientation,
                           picture_difference)
@@ -62,21 +62,10 @@ META_DIR = ".ibackup"
 JPEG_EXT = {".jpg", ".jpeg"}
 HEIC_EXT = {".heic", ".heif"}
 MONTH_DIR = re.compile(r"^(\d{2})_", re.ASCII)
-TMP_SUFFIX = ".fixpart"
-MAX_APP1 = 65533
 SPACE_MARGIN = 2 * 1024 ** 3
-CHUNK = 4 * 1024 * 1024
 
 
 # ------------------------------------------------------------------ helpers
-
-def sha256(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for block in iter(lambda: fh.read(CHUNK), b""):
-            h.update(block)
-    return h.hexdigest()
-
 
 def fs_type(path: str) -> str:
     if os.name != "nt":
@@ -93,72 +82,6 @@ def load_heif():
         return heic.load_heif()
     except heic.HeicUnavailable as exc:
         raise SystemExit(str(exc)) from exc
-
-
-def app1_for(tiff: bytes) -> bytes:
-    payload = b"Exif\x00\x00" + patch_orientation(tiff)
-    if len(payload) + 2 > MAX_APP1 + 2:
-        raise Refused(f"EXIF block too large for one JPEG segment ({len(payload)} bytes)")
-    return b"\xff\xe1" + struct.pack(">H", len(payload) + 2) + payload
-
-
-def insert_point(data: bytes) -> tuple[int, bool]:
-    """Where an APP1 goes (after SOI and any leading APP0), and whether an
-    EXIF APP1 already exists before the image data."""
-    if data[:2] != b"\xff\xd8":
-        raise Refused("not a JPEG")
-    pos, n, insert, has_exif = 2, len(data), None, False
-    while pos + 4 <= n and data[pos] == 0xFF:
-        marker = data[pos + 1]
-        if marker in (0xDA, 0xD9):
-            break
-        (seg_len,) = struct.unpack_from(">H", data, pos + 2)
-        if seg_len < 2:
-            raise Refused("damaged JPEG segment")
-        if marker != 0xE0 and insert is None:
-            insert = pos
-        if marker == 0xE1 and data[pos + 4:pos + 10] == b"Exif\x00\x00":
-            has_exif = True
-        pos += 2 + seg_len
-    return (insert if insert is not None else pos), has_exif
-
-
-def write_atomic(target: str, data: bytes, mtime: float) -> None:
-    tmp = target + TMP_SUFFIX
-    created = False
-    try:
-        with open(tmp, "xb") as fh:
-            created = True
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.utime(tmp, (time.time(), mtime))
-        os.replace(tmp, target)
-    finally:
-        if created and os.path.exists(tmp):
-            os.remove(tmp)
-
-
-def copy_aside(src: str, dst: str) -> None:
-    """A verified copy of src at dst; an identical copy already there is fine."""
-    if os.path.exists(dst):
-        if sha256(dst) != sha256(src):
-            raise Refused(f"{plain(dst)} exists with other content")
-        return
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    tmp = dst + TMP_SUFFIX
-    try:
-        shutil.copyfile(src, tmp)
-        st = os.stat(src)
-        os.utime(tmp, (st.st_atime, st.st_mtime))
-        with open(tmp, "rb+") as fh:
-            os.fsync(fh.fileno())
-        if sha256(tmp) != sha256(src):
-            raise Refused(f"copy to {plain(dst)} does not match the original")
-        os.replace(tmp, dst)
-    finally:
-        if os.path.exists(tmp):
-            os.remove(tmp)
 
 
 def move_aside(src: str, dst: str) -> None:
@@ -436,26 +359,8 @@ def plan_phase_c(plan: Plan, root: str, aside_heic: str) -> None:
 
 def do_exif(action: dict, root: str, aside_jpg: str) -> str:
     jpg = action["jpg"]
-    with open(jpg, "rb") as fh:
-        data = fh.read()
-    pos, has_exif = insert_point(data)
-    if has_exif:
-        raise Refused("the JPG has EXIF now")
-    app1 = app1_for(action["tiff"])
-    new = data[:pos] + app1 + data[pos:]
-    info = jpeg_segments(new[:pos + len(app1) + 1024])
-    taken, _ = exif.exif_datetime(exif.parse_tiff(info["exif"]))
-    if taken != action["taken"]:
-        raise Refused(f"EXIF date in the new file would be {taken}, expected {action['taken']}")
-    mtime = os.stat(jpg).st_mtime
     rel = os.path.relpath(jpg, fs_path(root))
-    copy_aside(jpg, os.path.join(fs_path(aside_jpg), rel))
-    write_atomic(jpg, new, mtime)
-    with open(jpg, "rb") as fh:
-        back = fh.read()
-    if back != new:
-        write_atomic(jpg, data, mtime)
-        raise Refused("read-back differed from what was written; the original was put back")
+    taken = add_exif(jpg, action["tiff"], action["taken"], os.path.join(fs_path(aside_jpg), rel))
     return f"EXIF date {taken}" + (f" (same EXIF also in {len(action['also'])} other HEIC)" if action["also"] else "")
 
 

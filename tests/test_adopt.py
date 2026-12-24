@@ -404,5 +404,138 @@ class HeicImportTests(AdoptTestCase):
         self.assertEqual(self.files(), self.before)
 
 
+class RestoreDatesTests(AdoptTestCase):
+    """--restore-dates: 2021/05_May/IMG_0500.jpg is the JPG without a date."""
+    REL = "2021/05_May/IMG_0500.jpg"
+
+    def setUp(self):
+        super().setUp()
+        self.adopt()
+        self.aside = self.root / "jpg-before"
+        self.jpg = self.dest / self.REL
+        self.original = self.jpg.read_bytes()
+        write_heic(self.src / "IMG_0500.HEIC", 2, MAY, VILA_NOVA)
+        os.utime(self.src / "IMG_0500.HEIC", (1620372600, 1620372600))
+
+    def restore(self, command="import", code=0) -> str:
+        expected = code
+        code, out = self.run_cli(command, "--source", str(self.src),
+                                 "--restore-dates", str(self.aside))
+        self.assertEqual(code, expected, out)
+        return out
+
+    def check_restored(self):
+        data = self.jpg.read_bytes()
+        tags = self.tags(data)
+        self.assertEqual(exif.exif_datetime(tags)[0], MAY)
+        self.assertAlmostEqual(exif.exif_gps(tags)[0], VILA_NOVA[0], places=3)
+        self.assertEqual(len(data) - len(self.original),
+                         4 + 6 + len(exif.exif_from_jpeg(data)))
+        self.assertTrue(data.endswith(self.original[20:]))
+        self.assertEqual((self.aside / self.REL).read_bytes(), self.original)
+        self.assertEqual(int(self.jpg.stat().st_mtime), int(RUN_DAY))
+        with Database(load_config(dest=self.dest).db_path) as db:
+            row, = db.find_by_filename(["IMG_0500.jpg"])
+        self.assertEqual(row["taken_at"], MAY.isoformat())
+        self.assertTrue(row["taken_at_source"].startswith("exif"))
+        self.assertAlmostEqual(row["lat"], VILA_NOVA[0], places=3)
+        self.assertEqual(row["source_kind"], pipeline.ADOPTED)
+        now = self.files()
+        self.assertEqual(now.keys(), self.before.keys())
+        self.assertEqual({k: v for k, v in now.items() if k != self.REL},
+                         {k: v for k, v in self.before.items() if k != self.REL})
+        self.assertEqual(self.run_cli("verify", "--deep")[0], 0)
+
+    def test_date_and_gps_come_back_and_the_picture_stays(self):
+        out = self.restore()
+        self.assertIn("of which got their date back from the HEIC       1", out)
+        self.check_restored()
+        first = self.files()
+        self.assertIn("got their date back from the HEIC       0", self.restore())
+        for command in ("reorganize", "relocate", "regeocode", "reindex"):
+            self.run_cli(command)
+        self.assertEqual(self.files(), first)
+
+    def test_scan_only_says_what_it_would_do(self):
+        out = self.restore("scan")
+        self.assertIn("JPGs without a date: 1.", out)
+        self.assertIn("got their date back from the HEIC       1", out)
+        self.assertEqual(self.files(), self.before)
+        self.assertFalse(self.aside.exists())
+
+    def test_without_the_flag_the_jpg_is_untouched_and_a_later_run_restores_it(self):
+        self.assertEqual(self.import_new(), [])
+        self.restore()
+        self.check_restored()
+
+    def test_stop_between_the_file_and_the_index_is_repaired(self):
+        with unittest.mock.patch.object(Database, "update_content",
+                                        side_effect=KeyboardInterrupt):
+            try:
+                self.run_cli("import", "--source", str(self.src),
+                             "--restore-dates", str(self.aside))
+            except KeyboardInterrupt:
+                pass
+        self.assertNotEqual(self.jpg.read_bytes(), self.original)
+        self.restore()
+        self.check_restored()
+
+    def test_leftover_of_a_killed_write_does_not_block(self):
+        Path(f"{self.jpg}.fixpart").write_bytes(b"half")
+        self.restore()
+        self.check_restored()
+
+    def test_failed_restore_is_reported_and_tried_again(self):
+        blocked = self.aside / self.REL
+        blocked.parent.mkdir(parents=True)
+        blocked.write_bytes(b"something else")
+        out = self.restore(code=1)
+        self.assertIn("date not restored", out)
+        self.assertEqual(self.files(), self.before)
+        blocked.unlink()
+        self.restore()
+        self.check_restored()
+
+    def test_heic_without_an_exif_date_changes_nothing(self):
+        real = heic.heic_meta
+        with unittest.mock.patch.object(
+                heic, "heic_meta", lambda *a: {**real(*a), "taken": None}):
+            self.restore(code=1)
+        self.assertEqual(self.files(), self.before)
+        self.assertEqual(self.run_cli("verify", "--deep")[0], 0)
+
+    def test_every_copy_of_the_photo_gets_its_date(self):
+        other = self.jpg.parent / "Nice" / "IMG_0500.jpg"
+        other.parent.mkdir()
+        shutil.copy2(self.jpg, other)
+        self.run_cli("reindex")
+        self.assertIn("got their date back from the HEIC       2", self.restore())
+        for path in (self.jpg, other):
+            self.assertEqual(exif.exif_datetime(self.tags(path.read_bytes()))[0], MAY)
+        self.assertEqual(self.run_cli("verify", "--deep")[0], 0)
+
+    def test_restored_photo_without_a_place_does_not_hide_the_next_neighbour(self):
+        write_jpg(self.jpg.parent / "Nice" / "IMG_0700.jpg", 31,
+                  datetime(2021, 5, 7, 10, 30), VILA_NOVA)
+        self.run_cli("reindex")
+        self.restore()
+        write_jpg(self.src / "DSC_1.JPG", 32, datetime(2021, 5, 7, 9, 40))
+        self.restore()
+        self.assertTrue((self.jpg.parent / "Nice" / "DSC_1.JPG").exists())
+
+    def test_another_picture_with_that_name_gives_no_date(self):
+        write_heic(self.src / "IMG_0500.HEIC", 6, MAY)
+        self.restore()
+        self.assertEqual(self.jpg.read_bytes(), self.original)
+        self.assertTrue((self.jpg.parent / "IMG_0500_2.jpg").exists())
+
+    def test_folder_inside_the_backup_is_refused(self):
+        code, out = self.run_cli("import", "--source", str(self.src),
+                                 "--restore-dates", str(self.dest / "x"))
+        self.assertEqual(code, 2)
+        self.assertIn("outside the backup", out)
+        self.assertEqual(self.files(), self.before)
+
+
 if __name__ == "__main__":
     unittest.main()

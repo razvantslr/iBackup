@@ -320,6 +320,22 @@ class Database:
             (place, place_source, lat, lon, gps_source, rel_path, media_id),
         )
 
+    def undated_adopted(self) -> tuple[int, int]:
+        """(count, bytes) of the adopted JPGs whose date is only their folder's."""
+        return tuple(self.conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM media WHERE source_kind = 'adopted'"
+            " AND taken_at_source = 'folder'"
+            " AND (filename LIKE '%.jpg' OR filename LIKE '%.jpeg')").fetchone())
+
+    def update_content(self, media_id: int, *, size: int, partial_md5: str,
+                       taken_at: str, taken_at_source: str, lat: float | None,
+                       lon: float | None, gps_source: str) -> None:
+        """The file got its EXIF back: new fingerprint, date and coordinates."""
+        self.conn.execute(
+            "UPDATE media SET size = ?, partial_md5 = ?, full_md5 = NULL, taken_at = ?,"
+            " taken_at_source = ?, lat = ?, lon = ?, gps_source = ? WHERE id = ?",
+            (size, partial_md5, taken_at, taken_at_source, lat, lon, gps_source, media_id))
+
     def set_rel_path(self, media_id: int, rel_path: str) -> None:
         self.conn.execute("UPDATE media SET rel_path = ? WHERE id = ?",
                           (rel_path, media_id))
@@ -395,7 +411,7 @@ class Database:
         ))
 
     def nearest_located_in_time(self, taken_at: str, window_hours: float):
-        """The closest photo in time that does have GPS, within the window."""
+        """The closest photo in time with GPS and a place, within the window."""
         try:
             pivot = datetime.fromisoformat(taken_at)
         except ValueError:
@@ -404,12 +420,12 @@ class Database:
         low, high = (pivot - delta).isoformat(), (pivot + delta).isoformat()
         before = self.conn.execute(
             "SELECT * FROM media WHERE lat IS NOT NULL AND taken_at IS NOT NULL"
-            " AND taken_at BETWEEN ? AND ? ORDER BY taken_at DESC LIMIT 1",
+            " AND place != '' AND taken_at BETWEEN ? AND ? ORDER BY taken_at DESC LIMIT 1",
             (low, taken_at),
         ).fetchone()
         after = self.conn.execute(
             "SELECT * FROM media WHERE lat IS NOT NULL AND taken_at IS NOT NULL"
-            " AND taken_at BETWEEN ? AND ? ORDER BY taken_at ASC LIMIT 1",
+            " AND place != '' AND taken_at BETWEEN ? AND ? ORDER BY taken_at ASC LIMIT 1",
             (taken_at, high),
         ).fetchone()
         best, best_gap = None, None

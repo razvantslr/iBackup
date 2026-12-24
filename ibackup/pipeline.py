@@ -19,9 +19,10 @@ import traceback
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import islice
 from pathlib import Path, PurePosixPath
 
-from . import heic, organize
+from . import exifcopy, heic, organize
 from .config import Config
 from .db import OLD_INDEX, Database
 from .geocode import Geocoder
@@ -78,6 +79,8 @@ class Stats:
     converted: int = 0
     already_converted: int = 0
     undated_jpgs: int = 0
+    dates_restored: int = 0
+    restore_failed: int = 0
 
     def as_dict(self) -> dict:
         return dict(self.__dict__)
@@ -121,7 +124,9 @@ def _flush(buffer):
 class Importer:
     def __init__(self, cfg: Config, db: Database, geocoder: Geocoder,
                  reporter: Reporter, *, dry_run: bool = False,
-                 limit: int | None = None):
+                 limit: int | None = None, restore_aside: Path | None = None):
+        # Where to keep the JPGs as they were, when their lost date is put back.
+        self.restore_aside = restore_aside
         self.cfg = cfg
         self.db = db
         self.geo = geocoder
@@ -150,6 +155,11 @@ class Importer:
         self.report.info(f"Source: {source.label}")
         self.report.info(f"Destination: {self.cfg.dest}"
                          + ("  [DRY-RUN, nothing is copied]" if self.dry_run else ""))
+
+        if self.restore_aside:
+            count, size = self.db.undated_adopted()
+            self.report.info(f"JPGs without a date: {count}. Their copies in "
+                             f"{self.restore_aside} take at most {human_size(size)}.")
 
         try:
             for group in group_items(source.iter_items()):
@@ -274,7 +284,14 @@ class Importer:
         if media_id is None:
             return fp, None
         # The backup may have changed since; only trust a row still present.
-        return fp, self.db.media_by_id(int(media_id))
+        row = self.db.media_by_id(int(media_id))
+        if row is not None and self._wants_date(row):
+            return fp, None  # the HEIC has to be read once more
+        return fp, row
+
+    def _wants_date(self, row) -> bool:
+        return (self.restore_aside is not None and row["source_kind"] == ADOPTED
+                and row["taken_at_source"] == FOLDER_DATE)
 
     def _remember(self, item: SourceItem, fp: Fingerprint,
                   media_id: int | None) -> None:
@@ -330,7 +347,8 @@ class Importer:
     def _find_converted(self, item: SourceItem, fp: Fingerprint,
                         local_path: Path | None, source: Source):
         """The JPG made earlier from this exact HEIC, or None."""
-        rows = self.db.find_by_heic(fp.size, fp.partial_md5)
+        rows = [row for row in self.db.find_by_heic(fp.size, fp.partial_md5)
+                if not self._wants_date(row)]
         if not rows:
             return None
         if local_path is not None:
@@ -342,15 +360,15 @@ class Importer:
             return rows[0]
         return next((row for row in rows if row["heic_md5"] == candidate_md5), None)
 
-    def _find_same_photo(self, item: SourceItem, path: Path, meta: MediaMeta):
-        """The JPG another tool, or the phone, already made of this HEIC.
+    def _same_photos(self, item: SourceItem, path: Path, meta: MediaMeta):
+        """The JPGs another tool, or the phone, already made of this HEIC.
 
         Same name, same EXIF date (or, for a JPG that lost its date, the same
         month folder) and the same picture at the same size. Anything less is
         imported: a copy too many is better than a photo lost.
         """
         if not meta.taken_at_source.startswith("exif"):
-            return None
+            return
         stems = [item.stem] + [f"{item.stem}_{i}" for i in range(1, 10)]
         names = [stem + ext for stem in stems for ext in (".jpg", ".jpeg")]
         for row in self.db.find_by_filename(names):
@@ -363,8 +381,7 @@ class Importer:
             elif (taken.year, taken.month) != (meta.taken_at.year, meta.taken_at.month):
                 continue
             if heic.same_picture(path, self.cfg.dest / row["rel_path"]):
-                return row
-        return None
+                yield row
 
     def _edited_original(self, item: SourceItem, meta: MediaMeta):
         """For an iPhone edit, IMG_E1234: the row of IMG_1234 taken at the same moment."""
@@ -448,8 +465,10 @@ class Importer:
             content = heic.content_kind(local.path)
             if content == "heif":
                 self._check_fetched(item, local.path, fp)
-                same = self._find_same_photo(item, local.path, meta)
-                if same is not None:
+                photos = self._same_photos(item, local.path, meta)
+                # One is enough to skip the HEIC; a lost date goes into each copy.
+                same = list(photos) if self.restore_aside else list(islice(photos, 1))
+                if same:
                     return self._on_same_photo(item, local.path, fp, same)
                 name, convert = item.stem + ".jpg", True
             elif item.ext in heic.HEIC_EXT:
@@ -545,16 +564,61 @@ class Importer:
         )
 
     def _on_same_photo(self, item: SourceItem, path: Path, fp: Fingerprint,
-                       row) -> Anchor | None:
+                       rows: list) -> Anchor | None:
         self.stats.already_converted += 1
-        if not (row["taken_at_source"] or "").startswith("exif"):
+        for i, row in enumerate(rows):
+            if (row["taken_at_source"] or "").startswith("exif"):
+                continue
             self.stats.undated_jpgs += 1
             self.report.detail(f"JPG without a date, its HEIC has it: "
                                f"{row['rel_path']} <- {item.ref}")
+            if self._wants_date(row):
+                rows[i] = self._restore_date(path, row)
+        row = rows[0]
         if not self.dry_run:
             self.db.add_heic_origin(fp.size, fp.partial_md5, file_md5(path),
                                     int(row["id"]), item.ref)
         return self._on_duplicate(item, fp, row)
+
+    def _restore_date(self, heic_path: Path, row):
+        """Give an adopted JPG the EXIF of its HEIC. Returns its row, updated.
+
+        If a run stops between the file and the index, the next one finds the
+        EXIF in place and only updates the row.
+        """
+        if self.dry_run:
+            self.stats.dates_restored += 1
+            return row
+        jpg = self.cfg.dest / row["rel_path"]
+        try:
+            pillow_heif, _ = heic.load_heif()
+            source = heic.heic_meta(pillow_heif, str(heic_path))
+            with jpg.open("rb") as fh:
+                has_exif = exifcopy.insert_point(fh.read())[1]
+            if not has_exif:
+                self._ensure_space(2 * jpg.stat().st_size)
+                Path(f"{jpg}{exifcopy.TMP_SUFFIX}").unlink(missing_ok=True)
+                exifcopy.add_exif(str(jpg), source["tiff"], source["taken"],
+                                  str(self.restore_aside / row["rel_path"]))
+            meta = extract(jpg, logical_path=PurePosixPath(row["rel_path"]), use_mtime=False)
+            if meta.taken_at is None or meta.taken_at != source["taken"]:
+                raise heic.Refused(f"its EXIF has the date {meta.taken_at}, "
+                                   f"the HEIC has {source['taken']}")
+        except (heic.Refused, OSError) as exc:
+            self.stats.errors += 1  # the phone may hold the only copy of the date
+            self.stats.restore_failed += 1
+            self.report.error(f"date not restored: {row['rel_path']}: {exc}")
+            return row
+        size = jpg.stat().st_size
+        self.db.update_content(
+            int(row["id"]), size=size,
+            partial_md5=partial_md5(jpg, size, self.cfg.partial_chunk),
+            taken_at=meta.taken_at.isoformat(), taken_at_source=meta.taken_at_source,
+            lat=meta.lat, lon=meta.lon, gps_source=meta.gps_source)
+        self.db.conn.commit()
+        self.stats.dates_restored += 1
+        self.report.detail(f"date restored: {row['rel_path']} ({meta.taken_at})")
+        return self.db.media_by_id(int(row["id"]))
 
     def _check_fetched(self, item: SourceItem, path: Path, fp: Fingerprint) -> None:
         """_place_file checks a copy against the source; a converted file can
@@ -934,7 +998,7 @@ def reindex(cfg: Config, db: Database, geocoder: Geocoder, report: Reporter) -> 
             root, onerror=lambda exc: unreadable(exc.filename, exc)):
         dirnames[:] = [d for d in dirnames if d.lower() not in skip]
         for name in sorted(filenames):
-            if name.endswith(".part"):
+            if name.endswith((".part", exifcopy.TMP_SUFFIX)):
                 continue
             full = Path(dirpath) / name
             rel = full.relative_to(root).as_posix()
