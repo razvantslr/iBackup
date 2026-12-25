@@ -7,7 +7,10 @@ shell behave as assumed; that still needs a phone.
 """
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import os
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -21,6 +24,7 @@ from ibackup.geocode import Geocoder
 from ibackup.reporter import Reporter
 from ibackup.sources import afc as afc_module
 from ibackup.sources import mtp as mtp_module
+from ibackup.sources.base import SourceLost
 from tests import fakes, synth
 
 BARCELONA = (41.3901, 2.1701)
@@ -74,8 +78,10 @@ class PhoneTestCase(unittest.TestCase):
 # --- AFC --------------------------------------------------------------------
 
 class AfcSourceTests(PhoneTestCase):
+    service_class = fakes.FakeAfcService
+
     def make_source(self, service=None, **kwargs):
-        service = service or fakes.FakeAfcService(self.phone)
+        service = service or self.service_class(self.phone)
         with patch.object(afc_module, "_import_pymobiledevice3",
                           fakes.afc_import_hook(service)):
             source = afc_module.AfcSource(**kwargs)
@@ -191,11 +197,84 @@ class AfcSourceTests(PhoneTestCase):
         self.assertEqual([path for path, _ in source.skipped], ["/DCIM/101APPLE"])
 
 
+class AsyncAfcSourceTests(AfcSourceTests):
+    """The same behaviour with the async calls of pymobiledevice3 8 and later."""
+    service_class = fakes.FakeAsyncAfcService
+    test_nanosecond_timestamps_are_converted = None  # its patch calls stat directly
+
+    def test_the_phone_is_answered_while_nobody_calls(self):
+        self.populate_phone()
+        source, service = self.make_source()
+        next(iter(source.iter_items()))
+        before = service.heartbeats
+        time.sleep(0.3)   # a photo being converted
+        self.assertGreater(service.heartbeats, before + 3)
+        self.assertEqual(len(service.loops), 1)
+
+        thread = source._run._thread
+        source.close()
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(service.calls["aclose"], 1)
+
+    def test_errors_of_a_call_reach_the_caller(self):
+        self.populate_phone()
+        source, _ = self.make_source()
+
+        async def times_out():
+            raise TimeoutError("the phone did not answer")
+
+        with self.assertRaisesRegex(TimeoutError, "did not answer"):
+            source._run(times_out)
+
+    def test_slow_call_is_waited_for(self):
+        source, _ = self.make_source()
+
+        async def slow():
+            await asyncio.sleep(0.8)
+            return "done"
+
+        self.assertEqual(source._run(slow), "done")
+
+    def test_phone_that_never_answers_ends_the_wait(self):
+        self.populate_phone()
+        source, service = self.make_source()
+        service.silent = True
+        with patch.object(afc_module, "ANSWER_SECONDS", 0.6):
+            with self.assertRaisesRegex(SourceLost, "did not answer"):
+                list(source.iter_items())
+        started = time.monotonic()
+        with self.assertRaises(SourceLost):   # the next calls do not wait again
+            list(source.iter_items())
+        source.close()
+        self.assertLess(time.monotonic() - started, 0.5)
+
+    def test_answer_arriving_as_the_wait_ends_is_kept(self):
+        source, _ = self.make_source()
+
+        class Late(concurrent.futures.Future):
+            def result(self, timeout=None):
+                if not self.done():
+                    self.set_result("late")
+                    raise TimeoutError
+                return super().result(timeout)
+
+        def late(coro, loop):
+            coro.close()
+            return Late()
+
+        waiting = asyncio.Future(loop=source._run._loop)
+        with patch.object(asyncio, "run_coroutine_threadsafe", late):
+            self.assertEqual(source._run(lambda: waiting), "late")
+        source.close()
+
+
 class AfcImportTests(PhoneTestCase):
+    service_class = fakes.FakeAfcService
+
     """The whole pipeline, against a source that is not a folder."""
 
     def make_source(self):
-        service = fakes.FakeAfcService(self.phone)
+        service = self.service_class(self.phone)
         with patch.object(afc_module, "_import_pymobiledevice3",
                           fakes.afc_import_hook(service)):
             return afc_module.AfcSource(), service
@@ -272,19 +351,81 @@ class AfcImportTests(PhoneTestCase):
     def test_a_file_vanishing_mid_run_is_reported_not_fatal(self):
         dcim = self.populate_phone()
         source, service = self.make_source()
-        real_contents = service.get_file_contents
+        real_open = service.fopen
 
-        def vanish(path):
+        def vanish(path, mode="r"):
             if path.endswith("IMG_0001.JPG"):
                 raise OSError("file no longer available")
-            return real_contents(path)
+            return real_open(path, mode)
 
-        with patch.object(service, "get_file_contents", vanish):
+        with patch.object(service, "fopen", vanish):
             stats, rows = self.import_from(source)
 
         self.assertEqual(stats.errors, 1)
         self.assertEqual(stats.imported, 3)
         self.assertNotIn("IMG_0001.JPG", {r["filename"] for r in rows})
+
+
+class AsyncAfcImportTests(AfcImportTests):
+    service_class = fakes.FakeAsyncAfcService
+
+    def test_a_file_cut_short_is_an_error_not_a_copy(self):
+        self.populate_phone()
+        source, service = self.make_source()
+        real_fread, big = service.fread, afc_module.CHUNK
+
+        with patch.object(afc_module, "CHUNK", 100):
+            def cut(handle, size):
+                service.calls["cut"] += size == 100
+                return b"" if size == 100 and service.calls["cut"] == 3 \
+                    else real_fread(handle, size)
+
+            with patch.object(service, "fread", cut):
+                stats, rows = self.import_from(source)
+        self.assertEqual(big, 4 * 1024 * 1024)
+        self.assertEqual((stats.errors, stats.imported), (1, 3))
+
+    def test_a_file_that_grew_is_an_error_not_a_copy(self):
+        dcim = self.populate_phone()
+        source, service = self.make_source()
+        real_fetch = source._fetch
+
+        def grow_then_fetch(item, target):
+            if item.name == "IMG_0001.JPG":
+                with (dcim / item.name).open("ab") as f:
+                    f.write(b"more")
+            real_fetch(item, target)
+
+        with patch.object(source, "_fetch", grow_then_fetch):
+            stats, rows = self.import_from(source)
+        self.assertEqual((stats.errors, stats.imported), (1, 3))
+        self.assertNotIn("IMG_0001.JPG", {r["filename"] for r in rows})
+
+    def test_unplugged_phone_is_an_error_and_the_next_run_continues(self):
+        for call, which in (("stat", 0), ("stat", 3), ("listdir", 0),
+                            ("listdir", 2), ("fopen", 1), ("fread", 3)):
+            with self.subTest(call=call, which=which):
+                self.tearDown()
+                self.setUp()
+                self.populate_phone()
+                source, service = self.make_source()
+                service.unplug_at = (call, which)
+                stats, _ = self.import_from(source)
+                self.assertTrue(service.unplugged)
+                self.assertGreaterEqual(stats.errors, 1)
+                self.assertLess(stats.imported, 4)
+                for handle in service._handles.values():
+                    handle.close()
+
+                source, _ = self.make_source()
+                again, rows = self.import_from(source)
+                self.assertEqual(again.errors, 0)
+                self.assertEqual(stats.imported + again.imported, 4)
+
+    def test_unreadable_camera_roll_is_an_error(self):
+        source, service = self.make_source()   # no /DCIM at all
+        stats, _ = self.import_from(source)
+        self.assertEqual(stats.errors, 1)
 
 
 # --- MTP --------------------------------------------------------------------

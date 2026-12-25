@@ -11,6 +11,7 @@ a phone.
 """
 from __future__ import annotations
 
+import asyncio
 import posixpath
 import shutil
 from collections import Counter
@@ -85,6 +86,48 @@ class FakeAfcService(_AfcBase):
         self._handles.pop(handle).close()
 
 
+class FakeAsyncAfcService(FakeAfcService):
+    """pymobiledevice3 8 and later: async calls, all on one running loop, and a
+    heartbeat that has to be answered while nobody is calling."""
+
+    def __init__(self, root):
+        super().__init__(root)
+        self.loops = set()
+        self.heartbeats = 0
+        self._heartbeat = None
+        self.unplug_at = None   # the name of the call and which one of them fails
+        self.unplugged = False
+        self.silent = False
+
+    async def _beat(self):
+        while True:
+            self.heartbeats += 1
+            await asyncio.sleep(0.01)
+
+    async def aclose(self):
+        self.calls["aclose"] += 1
+
+
+def _make_async(name):
+    async def call(self, *args, **kwargs):
+        self.loops.add(asyncio.get_running_loop())
+        if self._heartbeat is None:
+            self._heartbeat = asyncio.create_task(self._beat())
+        await asyncio.sleep(0)
+        if self.unplug_at == (name, self.calls[name]):
+            self.unplugged = True
+        if self.silent:
+            await asyncio.Event().wait()
+        if self.unplugged:
+            raise RuntimeError("connection terminated")
+        return getattr(FakeAfcService, name)(self, *args, **kwargs)
+    return call
+
+
+for _name in ("listdir", "stat", "fopen", "fseek", "fread", "fclose", "get_file_contents"):
+    setattr(FakeAsyncAfcService, _name, _make_async(_name))
+
+
 class FakeAfcServiceNoSeek(_AfcBase):
     """An older device: whole-file reads only."""
 
@@ -108,10 +151,15 @@ def afc_import_hook(service, *, lockdown=None):
             raise ConnectionError("no device")
         return device
 
+    async def create_async(serial=None, **kwargs):
+        return create_using_usbmux(serial, **kwargs)
+
     def afc_service(lockdown=None, **kwargs):
         return service
 
-    return lambda: (create_using_usbmux, afc_service)
+    create = (create_async if isinstance(service, FakeAsyncAfcService)
+              else create_using_usbmux)
+    return lambda: (create, afc_service)
 
 
 # --- MTP / Windows shell ----------------------------------------------------

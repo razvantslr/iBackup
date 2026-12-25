@@ -68,16 +68,18 @@ def dest_dir(taken_at: datetime | None, place: str | None, kind: str,
 
 
 def _folder_in_use(month: list[str], folder: str, cfg: Config) -> str:
-    """The other tool wrote `Vila Nova` where we write `Vila_Nova`:
-    use its folder when this month has one."""
+    """The other tool wrote `Vila Nova` where we write `Vila_Nova`: use its
+    folder when this month has one, and its spelling for a new one."""
     base = cfg.dest.joinpath(*month)
-    if (base / folder).is_dir() or not base.is_dir():
+    if (base / folder).is_dir():
         return folder
-    for entry in sorted(base.iterdir()):
+    for entry in sorted(base.iterdir()) if base.is_dir() else ():
         if (entry.is_dir()
                 and sanitize_component(entry.name).lower() == folder.lower()):
             return entry.name
-    return folder
+    if folder.startswith(("GPS_", "_")):
+        return folder
+    return folder.replace("_", " ")
 
 
 def dest_relpath(name: str, taken_at: datetime | None, place: str | None,

@@ -29,7 +29,7 @@ from .geocode import Geocoder
 from .hashing import Fingerprint, file_md5, partial_md5, partial_md5_from_reader
 from .mediameta import MediaMeta, extract, kind_for_name, utc_now
 from .reporter import Reporter
-from .sources.base import Localized, Source, SourceItem
+from .sources.base import Localized, Source, SourceItem, SourceLost
 from .util import GB, free_space, human_size, sanitize_component, unique_path
 
 _PRIMARY_ORDER = {"photo": 0, "video": 1, "sidecar": 2, "other": 3}
@@ -177,6 +177,11 @@ class Importer:
             self.report.error(f"Stopped: {exc}")
             self.report.info("Everything copied so far is indexed and valid; "
                              "free some space and run the same command again.")
+        except SourceLost as exc:
+            self.stats.errors += 1
+            self.report.error(f"Stopped: {exc}")
+            self.report.info("NOT everything was read. Reconnect the device and "
+                             "run the same command again: it continues from here.")
         finally:
             if not self.dry_run:
                 self.db.conn.commit()
@@ -213,7 +218,7 @@ class Importer:
     def _safe_process(self, source, item, group_key, anchor) -> Anchor | None:
         try:
             return self._process_item(source, item, group_key, anchor)
-        except NotEnoughSpace:
+        except (NotEnoughSpace, SourceLost):
             raise  # aborts the whole run, not just this file
         except Exception as exc:
             self.stats.errors += 1

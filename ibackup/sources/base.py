@@ -42,6 +42,10 @@ class Localized:
     claimed: bool = False  # the pipeline moved the file; do not delete it
 
 
+class SourceLost(RuntimeError):
+    """The device stopped answering: the run stops instead of looking complete."""
+
+
 class Source:
     """A source of files. Subclasses implement iter_items and _fetch."""
 

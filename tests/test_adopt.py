@@ -16,7 +16,10 @@ from tempfile import TemporaryDirectory
 from ibackup import cli, exif, heic, pipeline
 from ibackup.config import load_config
 from ibackup.db import Database
-from tests import synth
+from ibackup.organize import dest_dir
+from ibackup.sources import afc
+from ibackup.util import sanitize_component
+from tests import fakes, synth
 
 try:
     import pillow_heif
@@ -269,6 +272,26 @@ class HeicImportTests(AdoptTestCase):
         self.assertEqual(int(jpg.stat().st_mtime), 1667109600)
         self.assertEqual(self.run_cli("verify", "--deep")[0], 0)
 
+    def test_new_place_folder_is_spelled_like_the_old_ones(self):
+        write_heic(self.src / "IMG_0201.HEIC", 5, datetime(2023, 3, 1, 8, 0), VILA_NOVA)
+        write_heic(self.src / "IMG_0202.HEIC", 6, datetime(2023, 3, 1, 9, 0), VILA_NOVA)
+        write_heic(self.src / "IMG_0203.HEIC", 7, datetime(2023, 4, 1, 9, 0), (0.5, -30.5))
+        new = ["2023/03_March/Vila Nova/IMG_0201.jpg", "2023/03_March/Vila Nova/IMG_0202.jpg",
+               "2023/04_April/GPS_0.5N_30.5W/IMG_0203.jpg"]
+        self.assertEqual(self.import_new(), new)
+        for command in ("reorganize", "regeocode"):
+            self.run_cli(command)
+            self.assertEqual(sorted(self.files().keys() - self.before.keys()), new, command)
+
+    def test_spelling_of_new_place_folders(self):
+        cfg = load_config(dest=self.dest)
+        for place, folder in (("Sector 1", "Sector 1"), ("St. Gallen", "St. Gallen"),
+                              ("Baile_1_Mai", "Baile 1 Mai"), ("A/B c", "A B c"),
+                              ("GPS_28.1N_16.7W", "GPS_28.1N_16.7W"), ("Con", "_Con")):
+            path = dest_dir(datetime(2019, 1, 2), place, "photo", cfg)
+            self.assertEqual(path.name, folder)
+            self.assertEqual(sanitize_component(folder), sanitize_component(place))
+
     def test_second_run_and_another_copy_of_the_heic_add_nothing(self):
         source = write_heic(self.src / "IMG_0200.HEIC", 5, DAY, VILA_NOVA)
         self.assertEqual(len(self.import_new()), 1)
@@ -455,6 +478,33 @@ class RestoreDatesTests(AdoptTestCase):
         for command in ("reorganize", "relocate", "regeocode", "reindex"):
             self.run_cli(command)
         self.assertEqual(self.files(), first)
+
+    def test_date_comes_back_from_an_iphone(self):
+        folder = self.root / "iphone" / "DCIM" / "100APPLE"
+        folder.mkdir(parents=True)
+        shutil.copy2(self.src / "IMG_0500.HEIC", folder)
+        write_heic(folder / "IMG_0600.HEIC", 40, MAY, VILA_NOVA)
+        phone = fakes.FakeAsyncAfcService(self.root / "iphone")
+
+        def run():
+            with unittest.mock.patch.object(afc, "_import_pymobiledevice3",
+                                            fakes.afc_import_hook(phone)):
+                return self.run_cli("import", "--source", "iphone:afc",
+                                    "--restore-dates", str(self.aside))
+
+        code, out = run()
+        self.assertEqual(code, 0, out)
+        new = self.dest / "2021" / "05_May" / "Vila Nova" / "IMG_0600.jpg"
+        self.assertTrue(new.exists(), sorted(self.files().keys() - self.before.keys()))
+        phone.calls.clear()
+        self.assertEqual(run()[0], 0)
+        self.assertEqual(phone.calls["fopen"], 0)   # the second run reads no file
+        new.unlink()
+        new.parent.rmdir()
+        with Database(load_config(dest=self.dest).db_path) as db:
+            db.conn.execute("DELETE FROM heic_origins")
+            db.conn.execute("DELETE FROM media WHERE filename = 'IMG_0600.jpg'")
+        self.check_restored()
 
     def test_scan_only_says_what_it_would_do(self):
         out = self.restore("scan")
