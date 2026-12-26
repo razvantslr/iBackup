@@ -29,7 +29,7 @@ class Config:
     screenshot_dir: str = "Screenshots"
     detect_screenshots: bool = True
     rename_with_timestamp: bool = False
-    # The backup was made by another tool: its files are never moved, and new
+    # The backup was made by another tool: only `sort` moves its files, and new
     # ones go into its folders where the names match.
     adopted: bool = False
 
@@ -218,7 +218,7 @@ screenshot_dir = "{cfg.screenshot_dir}"  # own tree; "./Screenshots" = inside th
                                 # "" = file screenshots like ordinary photos
 detect_screenshots = true
 rename_with_timestamp = false # true => 20250114_183042_IMG_0001.heic
-adopted = {flag(cfg.adopted)}               # set by `adopt`: files that were already here never move
+adopted = {flag(cfg.adopted)}               # set by `adopt`: only `sort` moves what was already here
 
 [convert]
 heic_to_jpg = {flag(cfg.heic_to_jpg)}           # store HEIC as JPG (needs pillow and pillow-heif)

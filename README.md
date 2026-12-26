@@ -62,6 +62,7 @@ After `init` the path is stored in `config.toml`, so from elsewhere you can pass
 | `status` | What the backup holds: by year, by location, how much space. |
 | `verify [--deep]` | Check the files on the SSD against the index. |
 | `relocate` | Run the location guessing on its own. |
+| `sort` | Move the loose files of an adopted backup into the folders of their place. |
 | `reorganize` | Re-apply the layout rules to the whole backup after a config change. |
 | `regeocode` | Recompute the locations from the stored coordinates after a geocoding change. |
 | `reindex` | Rebuild the index from the existing files (if `index.db` is lost). |
@@ -112,8 +113,8 @@ can never disturb a placement based on real coordinates. Turn it off with
 `--no-infer`.
 
 **7. Screenshots** are filed by kind rather than place - they carry no GPS and
-would otherwise fill the no-location folder. A file is a screenshot if its name
-or folder says so, if its EXIF `Software` tag says so, or if it is a PNG with no
+would otherwise fill the no-location folder. A file is a screenshot if it carries
+the iPhone's label (EXIF UserComment `Screenshot`), if its name or folder says so, if its EXIF `Software` tag says so, or if it is a PNG with no
 EXIF date, no GPS and no camera name. `--verbose` prints which rule fired.
 
 **8. Writing.** A temporary `.part` file → verification (size + fingerprint) →
@@ -145,7 +146,7 @@ screenshot_dir = "Screenshots"  # own tree; "./Screenshots" = inside the month;
                                 # "" = file screenshots like ordinary photos
 detect_screenshots = true
 rename_with_timestamp = false   # true => 20250114_183042_IMG_0001.heic
-adopted = false                 # set by `adopt`
+adopted = false                 # set by `adopt`: only `sort` moves what was there
 
 [convert]
 heic_to_jpg = false             # store HEIC as JPG
@@ -197,14 +198,43 @@ tool. Without `--apply` it only says what it would do. With it:
    it is also the sign that this backup has files that must not move;
 2. a new config and index are written, with the layout that backup already has
    (`05_May`, no folder for unknown places, screenshots among the photos);
-3. every file is indexed and locked: no command moves it, now or later. If the
-   index is lost, `reindex` locks everything it finds.
+3. every file is indexed and locked: no command except `sort` moves it, now or
+   later. If the index is lost, `reindex` locks everything it finds.
 
 New photos go into the folders already there (`Vila Nova`, not
 `Vila_Nova`), and place names come from the old index where it has them.
 If the new `.ibackup` is lost, every command stops until you run `adopt --apply`
 again, which locks everything it finds. To undo, delete the new `.ibackup` and
 rename `.ibackup-v0` back.
+
+## Sorting an adopted backup
+
+`sort` moves the files that lie directly in a month folder of an adopted backup.
+Without `--apply` it only says what it would do; the log names every file it moves,
+and every loose file that stays, with the reason. Set `screenshot_dir = "./Screenshots"` in the config first.
+
+1. Screenshots go into `Screenshots` inside their month, also out of place folders.
+   A PNG that nothing marks as a screenshot is listed and stays.
+2. A Live Photo clip (same name, same moment) or an edited copy (`IMG_E1234`) goes
+   next to its photo.
+3. A file with GPS goes into the folder of its place, spelled like the folders
+   already there. A position within 2 km of one that the old tool had named gets that
+   name.
+4. A file without GPS but with an exact date (EXIF, or the creation date of an
+   iPhone movie) goes into the only place where files
+   with GPS were taken that day. If there were several, it moves only when all of
+   those within 30 minutes are in one place, and they lie on both sides of it or one
+   is within 5 minutes.
+
+A file whose exact date is in another month goes to that month. Named folders that
+are not places (events) keep everything they have, and film scans never move. An
+`import` applies the same rules to the new files; one more `sort` lets the older ones
+use the new evidence.
+
+Before the first move, `sort` writes an undo list in `.ibackup/sort`. After a run that
+stopped, the next one first puts the index and the files in agreement.
+`sort --undo FILE --apply` puts back what that run moved. Nothing is ever overwritten:
+when a name is taken, the file gets a number.
 
 ## HEIC stored as JPG
 

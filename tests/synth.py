@@ -23,6 +23,8 @@ def _pack_ifd(entries, ifd_offset: int, next_ifd: int = 0) -> bytes:
         if typ == 2:
             raw = value.encode("ascii") + b"\x00"
             items = len(raw)
+        elif typ == 7:
+            raw, items = value, len(value)
         elif typ == 4:
             values = value if isinstance(value, (list, tuple)) else [value]
             raw = b"".join(struct.pack("<I", v) for v in values)
@@ -55,8 +57,9 @@ def _dms(value: float):
 
 def build_exif(taken_at: datetime | None = None, gps=None,
                make: str | None = "Apple", model: str | None = "iPhone 13",
-               software: str | None = None) -> bytes:
-    """A TIFF/EXIF block carrying the date, GPS, camera name and Software tag."""
+               software: str | None = None, comment: bytes | None = None) -> bytes:
+    """A TIFF/EXIF block carrying the date, GPS, camera name, Software tag and
+    UserComment."""
     ifd0 = []
     if make:
         ifd0.append((0x010F, 2, make))
@@ -70,6 +73,8 @@ def build_exif(taken_at: datetime | None = None, gps=None,
         stamp = taken_at.strftime("%Y:%m:%d %H:%M:%S")
         exif_entries.append((0x9003, 2, stamp))
         exif_entries.append((0x9004, 2, stamp))
+    if comment is not None:
+        exif_entries.append((0x9286, 7, comment))
 
     gps_entries = []
     if gps is not None:

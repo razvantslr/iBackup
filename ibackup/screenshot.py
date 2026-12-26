@@ -9,7 +9,8 @@ EXIF we already parse gives us the Software tag and the camera name. And the
 resolution heuristic is gone - v0.1 flagged anything at or below 1792x828, which
 misfiled every resized or messaging-app photo. What replaces it is narrower: a
 PNG with no EXIF date, no GPS and no camera is a screenshot, because a real
-photograph carries at least one of those.
+photograph carries at least one of those. The iPhone labels its screenshots, and
+gives them a date, so the label comes first.
 """
 from __future__ import annotations
 
@@ -28,6 +29,8 @@ KEYWORDS = (
 _SEPARATORS = re.compile(r"[\s_\-.()\[\]]+")
 
 PNG_EXT = ".png"
+IPHONE_LABEL = "iPhone label"
+BARE_PNG = "PNG without camera metadata"
 
 
 def _normalize(text: str) -> str:
@@ -48,6 +51,9 @@ def screenshot_reason(path, meta) -> str | None:
     """
     path = Path(path)
 
+    if meta.screenshot_label:
+        return IPHONE_LABEL
+
     if _has_keyword(path.name):
         return "filename"
 
@@ -66,7 +72,7 @@ def screenshot_reason(path, meta) -> str | None:
                 and not meta.has_gps
                 and not meta.make
                 and not meta.model):
-            return "PNG without camera metadata"
+            return BARE_PNG
 
     return None
 

@@ -39,6 +39,7 @@ class MediaMeta:
     make: str | None = None
     model: str | None = None
     software: str | None = None
+    screenshot_label: bool = False   # the iPhone says so
     screenshot_reason: str = ""
     read_error: str = ""
 
@@ -168,6 +169,7 @@ def extract(path, *, logical_path=None, use_filename: bool = True,
                                        else "exif:GPS")
                 meta.make, meta.model = exif.exif_camera(tags)
                 meta.software = exif.exif_software(tags)
+                meta.screenshot_label = exif.is_labelled_screenshot(tags)
                 if meta.taken_at is None:
                     gps_dt = exif.exif_gps_datetime(tags)
                     if gps_dt is not None:

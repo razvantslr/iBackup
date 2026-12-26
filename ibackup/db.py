@@ -343,6 +343,21 @@ class Database:
         self.conn.execute("UPDATE media SET rel_path = ? WHERE id = ?",
                           (rel_path, media_id))
 
+    def media_by_path(self, rel_path: str):
+        return self.conn.execute(
+            "SELECT * FROM media WHERE rel_path = ?", (rel_path,)).fetchone()
+
+    def make_durable(self) -> None:
+        """Commit, and wait until it is on the disk: a commit alone can still be
+        lost in a power cut (synchronous=NORMAL)."""
+        self.conn.commit()
+        self.conn.execute("PRAGMA wal_checkpoint(FULL)").fetchall()
+
+    def set_columns(self, media_id: int, **values) -> None:
+        self.conn.execute(
+            f"UPDATE media SET {', '.join(f'{name} = ?' for name in values)} WHERE id = ?",
+            (*values.values(), media_id))
+
     def rel_path_exists(self, rel_path: str) -> bool:
         row = self.conn.execute(
             "SELECT 1 FROM media WHERE rel_path = ? LIMIT 1", (rel_path,)
@@ -403,6 +418,15 @@ class Database:
             " VALUES (?, ?, ?, ?)",
             (lat, lon, place, source),
         )
+
+    def place_names(self) -> list[str]:
+        """The places we have a name for, not only coordinates."""
+        return [row[0] for row in self.conn.execute(
+            "SELECT DISTINCT place FROM place_cache WHERE source != 'grid'")]
+
+    def old_places(self) -> list[sqlite3.Row]:
+        return list(self.conn.execute(
+            "SELECT lat, lon, place FROM place_cache WHERE source = ?", (OLD_INDEX,)))
 
     # --- queries used when guessing a location -----------------------------
 

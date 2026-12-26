@@ -24,6 +24,8 @@ TAG_USER_COMMENT = 0x9286
 # UserComment of an EXIF block that `fill-dates` wrote.
 ESTIMATE_MARK = b"ASCII\x00\x00\x00ibackup estimate"
 ESTIMATED = "estimated"
+# UserComment of an iPhone screenshot, whatever its format.
+SCREENSHOT_LABEL = b"ASCII\x00\x00\x00Screenshot"
 
 GPS_LAT_REF = 0x0001
 GPS_LAT = 0x0002
@@ -164,6 +166,11 @@ def exif_datetime(tags):
 def is_estimate(tags) -> bool:
     comment = tags.get("exif", {}).get(TAG_USER_COMMENT)
     return isinstance(comment, bytes) and comment.startswith(ESTIMATE_MARK)
+
+
+def is_labelled_screenshot(tags) -> bool:
+    comment = tags.get("exif", {}).get(TAG_USER_COMMENT)
+    return isinstance(comment, bytes) and comment.rstrip(b"\x00 ") == SCREENSHOT_LABEL
 
 
 def _rational(value):

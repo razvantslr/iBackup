@@ -571,7 +571,8 @@ class RestoreDatesTests(AdoptTestCase):
         self.restore()
         write_jpg(self.src / "DSC_1.JPG", 32, datetime(2021, 5, 7, 9, 40))
         self.restore()
-        self.assertTrue((self.jpg.parent / "Nice" / "DSC_1.JPG").exists())
+        # "Nice" is not the name of that place, so it counts as an event folder.
+        self.assertTrue((self.jpg.parent / "Vila Nova" / "DSC_1.JPG").exists())
 
     def test_another_picture_with_that_name_gives_no_date(self):
         write_heic(self.src / "IMG_0500.HEIC", 6, MAY)

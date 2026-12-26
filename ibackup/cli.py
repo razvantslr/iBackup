@@ -9,7 +9,7 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
-from . import __version__, adopt, fill, heic, pipeline
+from . import __version__, adopt, fill, heic, pipeline, sort
 from .config import MEDIA_KINDS, OLD_INTERNAL_DIR, Config, load_config, write_default_config
 from .db import Database, is_foreign_index
 from .geocode import Geocoder, load_geonames
@@ -324,9 +324,51 @@ def cmd_relocate(args) -> int:
     report = _reporter(cfg, args, "relocate")
     try:
         with Database(cfg.db_path) as db:
-            moved = pipeline.infer_locations(cfg, db, report, dry_run=args.dry_run)
+            if cfg.adopted:
+                _require_whole_index(db)
+                stats = sort.sort(cfg, db, build_geocoder(cfg, report), report,
+                                  apply=not args.dry_run, only_new=True)
+                report.summary("Locations guessed:", stats)
+                return 1 if stats["errors"] else 0
+            else:
+                moved = pipeline.infer_locations(cfg, db, report, dry_run=args.dry_run)
         report.info(f"Locations guessed and files moved: {moved}")
         return 0
+    finally:
+        report.close()
+
+
+def _require_whole_index(db: Database) -> None:
+    if not db.is_indexed():
+        raise ValueError("the index does not cover the whole backup yet. "
+                         "Run 'reindex' first; nothing was moved.")
+
+
+def cmd_sort(args) -> int:
+    cfg = _config_from_args(args)
+    if not cfg.adopted:
+        raise ValueError("sort is for a backup taken over with 'adopt'; "
+                         "for others there is 'reorganize'.")
+    if not cfg.screenshot_dir.startswith("./"):
+        raise ValueError(f'set screenshot_dir = "./Screenshots" in {cfg.config_path} first, '
+                         f"so that new screenshots go there too. Nothing was moved.")
+    journal = Path(args.undo) if args.undo else None
+    if journal and not journal.is_file():
+        raise ValueError(f"no such undo list: {journal}")
+    args.dry_run = not args.apply
+    report = _reporter(cfg, args, "sort")
+    try:
+        with Database(cfg.db_path) as db:
+            _require_whole_index(db)
+            if journal:
+                stats = sort.undo(cfg, db, report, journal, args.apply)
+            else:
+                stats = sort.sort(cfg, db, build_geocoder(cfg, report), report,
+                                  apply=args.apply, limit=args.limit)
+        report.summary("Result:" if args.apply else
+                       "Result (nothing moved; --apply moves):", stats)
+        report.info(f"Log: {report.log_path}")
+        return 1 if stats["errors"] else 0
     finally:
         report.close()
 
@@ -496,6 +538,16 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("relocate", help="guess missing locations and move the files")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_relocate)
+
+    p = sub.add_parser("sort", help="move the loose files of an adopted backup into "
+                                    "the folders of their place, and its screenshots "
+                                    "into Screenshots")
+    p.add_argument("--apply", action="store_true",
+                   help="do it (default: only say what would happen)")
+    p.add_argument("--limit", type=int, help="stop after N files (for testing)")
+    p.add_argument("--undo", metavar="FILE",
+                   help="put back what the run with this undo list moved")
+    p.set_defaults(func=cmd_sort)
 
     p = sub.add_parser("reorganize",
                        help="re-apply the layout rules to the whole backup")

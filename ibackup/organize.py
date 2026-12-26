@@ -1,6 +1,7 @@
 """Turning metadata into a path on the SSD: year / month / place / file."""
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime
 from pathlib import PurePosixPath
 
@@ -69,7 +70,8 @@ def dest_dir(taken_at: datetime | None, place: str | None, kind: str,
 
 def _folder_in_use(month: list[str], folder: str, cfg: Config) -> str:
     """The other tool wrote `Vila Nova` where we write `Vila_Nova`: use its
-    folder when this month has one, and its spelling for a new one."""
+    folder when this month has one, and the spelling of the other months for a
+    new one."""
     base = cfg.dest.joinpath(*month)
     if (base / folder).is_dir():
         return folder
@@ -79,7 +81,11 @@ def _folder_in_use(month: list[str], folder: str, cfg: Config) -> str:
             return entry.name
     if folder.startswith(("GPS_", "_")):
         return folder
-    return folder.replace("_", " ")
+    ours = folder.replace("_", " ")
+    used = Counter(entry.name for entry in cfg.dest.glob("[12][0-9][0-9][0-9]/[01][0-9]_*/*/")
+                   if sanitize_component(entry.name).lower() == folder.lower()
+                   and (entry.name == ours or entry.name.lower() != ours.lower()))
+    return max(used, key=lambda name: (used[name], name == ours), default=ours)
 
 
 def dest_relpath(name: str, taken_at: datetime | None, place: str | None,

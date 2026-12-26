@@ -25,10 +25,11 @@ from pathlib import Path, PurePosixPath
 from . import exif, exifcopy, heic, organize
 from .config import Config
 from .db import BEFORE_DATE, OLD_INDEX, Database
-from .geocode import Geocoder
+from .geocode import Geocoder, haversine_km
 from .hashing import Fingerprint, file_md5, partial_md5, partial_md5_from_reader
 from .mediameta import MediaMeta, extract, kind_for_name, utc_now
 from .reporter import Reporter
+from .screenshot import BARE_PNG
 from .sources.base import Localized, Source, SourceItem, SourceLost
 from .util import GB, free_space, human_size, sanitize_component, unique_path
 
@@ -44,6 +45,10 @@ WITH_ADOPTED = "adopted-photo"
 # taken_at_source when only the year/month folder tells the date.
 FOLDER_DATE = "folder"
 NOT_EXACT = (FOLDER_DATE, exif.ESTIMATED)
+# In an adopted backup, a position this close to one the other tool had named gets
+# the same name: the geocoder knows only the big cities, or other spellings.
+SAME_PLACE_KM = 2.0
+NEAR_OLD_PLACE = "near-old-index"
 
 
 class NotEnoughSpace(RuntimeError):
@@ -194,7 +199,13 @@ class Importer:
                 self.report.info("Not media, left in the source: " + ", ".join(
                     f"{ext} x{count}" for ext, count in source.ignored.most_common()))
 
-        if self.cfg.infer_enabled and not self.dry_run:
+        if self.cfg.adopted and not self.dry_run:
+            from . import sort
+            moved = sort.sort(self.cfg, self.db, self.geo, self.report,
+                              apply=True, only_new=True)
+            self.stats.inferred_places = moved["moved"]
+            self.stats.errors += moved["errors"]
+        elif self.cfg.infer_enabled and not self.dry_run:
             self.stats.inferred_places = infer_locations(
                 self.cfg, self.db, self.report, dry_run=False
             )
@@ -452,6 +463,11 @@ class Importer:
             if meta.kind == "screenshot":
                 self.report.detail(
                     f"screenshot ({meta.screenshot_reason}): {_source_path(item)}")
+
+            if self.cfg.adopted and meta.screenshot_reason == BARE_PNG:
+                meta.kind = "photo"
+                self.report.info(f"PNG without the iPhone's screenshot label, stored "
+                                 f"as a photo: {_source_path(item)}")
 
         # Screenshots can only be told apart once the metadata has been read, so
         # this filter runs here rather than during enumeration. On a phone that
@@ -715,15 +731,10 @@ class Importer:
     def _resolve_place(self, lat, lon) -> tuple[str, str]:
         if lat is None or lon is None:
             return self.unknown_place, ""
-        key = self.geo.cluster_key(lat, lon)
-        cached = self.db.cached_place(key[0], key[1])
-        if cached:
-            return cached
-        name, source = self.geo.place_name(lat, lon)
-        folder = organize.place_folder(name, self.cfg)
+        place = resolve_place(self.cfg, self.db, self.geo, lat, lon)
         if not self.dry_run:
-            self.db.cache_place(key[0], key[1], folder, source)
-        return folder, source
+            self.db.cache_place(*self.geo.cluster_key(lat, lon), *place)
+        return place
 
     def _cleanup_staging(self) -> None:
         staging = self.cfg.staging_dir
@@ -745,6 +756,22 @@ def _parse_taken(value) -> datetime | None:
         return datetime.fromisoformat(value)
     except (TypeError, ValueError):
         return None
+
+
+def resolve_place(cfg: Config, db: Database, geocoder: Geocoder, lat: float, lon: float,
+                  only_old: bool = False) -> tuple[str, str]:
+    """The place's folder name and where it comes from. `only_old`: do not trust
+    what the geocoder said earlier, its settings changed."""
+    cached = db.cached_place(*geocoder.cluster_key(lat, lon))
+    if cached and (cached[1] == OLD_INDEX or not only_old and cached[1] != "grid"):
+        return cached
+    if cfg.adopted:
+        km, near = min(((haversine_km(lat, lon, row["lat"], row["lon"]), row["place"])
+                        for row in db.old_places()), default=(None, None))
+        if near and km <= SAME_PLACE_KM:
+            return near, NEAR_OLD_PLACE
+    name, source = geocoder.place_name(lat, lon)
+    return organize.place_folder(name, cfg), source
 
 
 def _relocate_file(cfg: Config, report: Reporter, row, new_rel: PurePosixPath,
@@ -916,12 +943,7 @@ def regeocode(cfg: Config, db: Database, geocoder: Geocoder, report: Reporter,
 
         key = geocoder.cluster_key(lat, lon)
         if key not in resolved:
-            cached = db.cached_place(key[0], key[1])
-            if cached and cached[1] == OLD_INDEX:
-                resolved[key] = cached
-            else:
-                name, source = geocoder.place_name(lat, lon)
-                resolved[key] = (organize.place_folder(name, cfg), source)
+            resolved[key] = resolve_place(cfg, db, geocoder, lat, lon, only_old=True)
             if not dry_run:
                 db.cache_place(key[0], key[1], *resolved[key])
         place, place_source = resolved[key]
