@@ -222,6 +222,12 @@ HEIC's EXIF into it. The picture data stays byte for byte the same, the file sta
 where it is, and the JPG as it was is kept in `FOLDER`, which must be outside the
 backup.
 
+`fill-dates --list FILE.csv --aside FOLDER` does the same for JPGs whose HEIC is
+gone, with dates and positions you estimated yourself (columns `file`, `day_time`,
+`day_from`, `lat`, `lon`, `gps_from`). It only counts until you add `--apply`. It
+never replaces an exact date, and it marks what it writes (EXIF UserComment
+`ibackup estimate`), so that `--restore-dates` can still put the exact date there.
+
 ## iPhone: read this first
 
 - **Unlock the phone** and accept *Trust This Computer* on first connection.

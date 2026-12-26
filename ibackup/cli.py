@@ -9,7 +9,7 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
-from . import __version__, adopt, heic, pipeline
+from . import __version__, adopt, fill, heic, pipeline
 from .config import MEDIA_KINDS, OLD_INTERNAL_DIR, Config, load_config, write_default_config
 from .db import Database, is_foreign_index
 from .geocode import Geocoder, load_geonames
@@ -195,10 +195,32 @@ def _restore_folder(cfg: Config, args) -> Path | None:
         return None
     if not (cfg.adopted and cfg.heic_to_jpg):
         raise ValueError("--restore-dates is for a backup taken over with 'adopt'.")
-    aside, dest = Path(args.restore_dates).resolve(), cfg.dest.resolve()
+    return _aside_folder(cfg, args.restore_dates, "--restore-dates")
+
+
+def _aside_folder(cfg: Config, folder: str, option: str) -> Path:
+    aside, dest = Path(folder).resolve(), cfg.dest.resolve()
     if aside == dest or dest in aside.parents or aside in dest.parents:
-        raise ValueError(f"The folder for --restore-dates must be outside the backup: {aside}")
+        raise ValueError(f"The folder for {option} must be outside the backup: {aside}")
     return aside
+
+
+def cmd_fill_dates(args) -> int:
+    cfg = _config_from_args(args)
+    if not cfg.adopted:
+        raise ValueError("fill-dates is for a backup taken over with 'adopt'.")
+    aside = _aside_folder(cfg, args.aside, "--aside")
+    estimates = fill.read_list(Path(args.list))
+    args.dry_run = not args.apply
+    report = _reporter(cfg, args, "fill-dates")
+    try:
+        with Database(cfg.db_path) as db:
+            stats = fill.fill(cfg, db, report, estimates, aside, args.apply, args.limit)
+        report.summary("Result:" if args.apply else
+                       "Result (nothing changed; --apply writes):", stats)
+        return 1 if stats["errors"] else 0
+    finally:
+        report.close()
 
 
 def cmd_import(args) -> int:
@@ -449,6 +471,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_import, dry_run=True, no_infer=True, strict_dedup=False)
 
     _add_restore_dates(p)
+
+    p = sub.add_parser("fill-dates", help="write estimated dates and GPS into the JPGs "
+                                          "of an adopted backup that have none")
+    p.add_argument("--list", required=True, metavar="CSV",
+                   help="columns file, day_time, day_from, lat, lon, gps_from")
+    p.add_argument("--aside", required=True, metavar="FOLDER",
+                   help="where each JPG is kept as it was; outside the backup")
+    p.add_argument("--limit", type=int, help="stop after N photos (for testing)")
+    p.add_argument("--apply", action="store_true",
+                   help="do it (default: only say what would happen)")
+    p.set_defaults(func=cmd_fill_dates)
 
     p = sub.add_parser("devices", help="which iPhones are visible over USB")
     p.set_defaults(func=cmd_devices)

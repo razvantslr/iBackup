@@ -19,6 +19,11 @@ TAG_GPS_IFD = 0x8825
 TAG_DATETIME_ORIGINAL = 0x9003
 TAG_DATETIME_DIGITIZED = 0x9004
 TAG_OFFSET_TIME_ORIGINAL = 0x9011
+TAG_USER_COMMENT = 0x9286
+
+# UserComment of an EXIF block that `fill-dates` wrote.
+ESTIMATE_MARK = b"ASCII\x00\x00\x00ibackup estimate"
+ESTIMATED = "estimated"
 
 GPS_LAT_REF = 0x0001
 GPS_LAT = 0x0002
@@ -152,8 +157,13 @@ def exif_datetime(tags):
     ):
         dt = _parse_exif_datetime(value)
         if dt is not None:
-            return dt, source
+            return dt, ESTIMATED if is_estimate(tags) else source
     return None, ""
+
+
+def is_estimate(tags) -> bool:
+    comment = tags.get("exif", {}).get(TAG_USER_COMMENT)
+    return isinstance(comment, bytes) and comment.startswith(ESTIMATE_MARK)
 
 
 def _rational(value):

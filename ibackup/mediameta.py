@@ -164,7 +164,8 @@ def extract(path, *, logical_path=None, use_filename: bool = True,
                 coords = exif.exif_gps(tags)
                 if coords:
                     meta.lat, meta.lon = coords
-                    meta.gps_source = "exif:GPS"
+                    meta.gps_source = (exif.ESTIMATED if exif.is_estimate(tags)
+                                       else "exif:GPS")
                 meta.make, meta.model = exif.exif_camera(tags)
                 meta.software = exif.exif_software(tags)
                 if meta.taken_at is None:

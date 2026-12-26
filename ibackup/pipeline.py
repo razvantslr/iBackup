@@ -22,9 +22,9 @@ from datetime import datetime
 from itertools import islice
 from pathlib import Path, PurePosixPath
 
-from . import exifcopy, heic, organize
+from . import exif, exifcopy, heic, organize
 from .config import Config
-from .db import OLD_INDEX, Database
+from .db import BEFORE_DATE, OLD_INDEX, Database
 from .geocode import Geocoder
 from .hashing import Fingerprint, file_md5, partial_md5, partial_md5_from_reader
 from .mediameta import MediaMeta, extract, kind_for_name, utc_now
@@ -43,6 +43,7 @@ ADOPTED = "adopted"
 WITH_ADOPTED = "adopted-photo"
 # taken_at_source when only the year/month folder tells the date.
 FOLDER_DATE = "folder"
+NOT_EXACT = (FOLDER_DATE, exif.ESTIMATED)
 
 
 class NotEnoughSpace(RuntimeError):
@@ -296,7 +297,7 @@ class Importer:
 
     def _wants_date(self, row) -> bool:
         return (self.restore_aside is not None and row["source_kind"] == ADOPTED
-                and row["taken_at_source"] == FOLDER_DATE)
+                and row["taken_at_source"] in NOT_EXACT)
 
     def _remember(self, item: SourceItem, fp: Fingerprint,
                   media_id: int | None) -> None:
@@ -351,9 +352,9 @@ class Importer:
 
     def _find_converted(self, item: SourceItem, fp: Fingerprint,
                         local_path: Path | None, source: Source):
-        """The JPG made earlier from this exact HEIC, or None."""
+        """The JPG made earlier from this exact HEIC (or JPG without a date), or None."""
         rows = [row for row in self.db.find_by_heic(fp.size, fp.partial_md5)
-                if not self._wants_date(row)]
+                if row["heic_ref"] == BEFORE_DATE or not self._wants_date(row)]
         if not rows:
             return None
         if local_path is not None:
@@ -422,8 +423,8 @@ class Importer:
             except ValueError:
                 taken = None
         get = row.get if isinstance(row, dict) else row.__getitem__
-        if get("taken_at_source") == FOLDER_DATE:
-            taken = None  # the month is known, the day is not
+        if get("taken_at_source") in NOT_EXACT:
+            taken = None  # a file paired with it knows better
         return Anchor(
             dest_dir=path.parent, stem=path.stem, taken_at=taken,
             place=get("place") or self.unknown_place,
@@ -599,8 +600,9 @@ class Importer:
             pillow_heif, _ = heic.load_heif()
             source = heic.heic_meta(pillow_heif, str(heic_path))
             with jpg.open("rb") as fh:
-                has_exif = exifcopy.insert_point(fh.read())[1]
-            if not has_exif:
+                data = fh.read()
+            if (not exifcopy.insert_point(data)[1]
+                    or exifcopy.without_estimate(data) is not None):
                 self._ensure_space(2 * jpg.stat().st_size)
                 Path(f"{jpg}{exifcopy.TMP_SUFFIX}").unlink(missing_ok=True)
                 exifcopy.add_exif(str(jpg), source["tiff"], source["taken"],
@@ -614,6 +616,11 @@ class Importer:
             self.stats.restore_failed += 1
             self.report.error(f"date not restored: {row['rel_path']}: {exc}")
             return row
+        if row["gps_source"] == exif.ESTIMATED and not meta.has_gps:
+            self.report.warn(f"its HEIC has no position; the estimated one is gone: "
+                             f"{row['rel_path']} ({row['lat']}, {row['lon']})")
+        remember_original(self.db, row, self.restore_aside / row["rel_path"],
+                          self.cfg.partial_chunk)
         size = jpg.stat().st_size
         self.db.update_content(
             int(row["id"]), size=size,
@@ -762,6 +769,14 @@ def _relocate_file(cfg: Config, report: Reporter, row, new_rel: PurePosixPath,
         os.replace(old_abs, new_abs)
         _prune_empty(old_abs.parent, cfg.dest)
     return rel_final
+
+
+def remember_original(db: Database, row, original: Path, chunk: int) -> None:
+    """Keep recognising the JPG as it was before its date was written into it."""
+    if original.is_file():
+        size = original.stat().st_size
+        db.add_heic_origin(size, partial_md5(original, size, chunk), file_md5(original),
+                           int(row["id"]), BEFORE_DATE)
 
 
 def _is_locked(row) -> bool:

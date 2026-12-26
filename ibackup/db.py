@@ -65,7 +65,8 @@ CREATE TABLE IF NOT EXISTS duplicates (
     seen_at          TEXT
 );
 
--- The HEIC files a converted JPG (or an already converted one) stands for.
+-- The HEIC files a converted JPG (or an already converted one) stands for, and
+-- the JPGs as they were before a date was written into them (BEFORE_DATE).
 CREATE TABLE IF NOT EXISTS heic_origins (
     size        INTEGER NOT NULL,
     partial_md5 TEXT    NOT NULL,
@@ -116,6 +117,7 @@ CREATE TABLE IF NOT EXISTS errors (
 """
 
 
+BEFORE_DATE = "before-date"   # heic_origins.source_ref of a JPG that got a date
 OLD_INDEX = "old-index"   # place_cache.source of the names `adopt` brought over
 
 
@@ -258,7 +260,8 @@ class Database:
     def find_by_heic(self, size: int, partial_md5: str) -> list[sqlite3.Row]:
         """The JPGs that stand for a HEIC with this fingerprint."""
         return list(self.conn.execute(
-            "SELECT media.*, heic_origins.full_md5 AS heic_md5 FROM heic_origins"
+            "SELECT media.*, heic_origins.full_md5 AS heic_md5,"
+            " heic_origins.source_ref AS heic_ref FROM heic_origins"
             " JOIN media ON media.id = heic_origins.media_id"
             " WHERE heic_origins.size = ? AND heic_origins.partial_md5 = ?",
             (size, partial_md5),
@@ -321,10 +324,10 @@ class Database:
         )
 
     def undated_adopted(self) -> tuple[int, int]:
-        """(count, bytes) of the adopted JPGs whose date is only their folder's."""
+        """(count, bytes) of the adopted JPGs without an exact date."""
         return tuple(self.conn.execute(
             "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM media WHERE source_kind = 'adopted'"
-            " AND taken_at_source = 'folder'"
+            " AND taken_at_source IN ('folder', 'estimated')"
             " AND (filename LIKE '%.jpg' OR filename LIKE '%.jpeg')").fetchone())
 
     def update_content(self, media_id: int, *, size: int, partial_md5: str,
@@ -417,15 +420,19 @@ class Database:
         except ValueError:
             return None
         delta = timedelta(hours=window_hours)
+        # A folder's date is the first of its month, an estimate can be hours off.
+        exact = " AND COALESCE(taken_at_source, '') NOT IN ('folder', 'estimated')"
         low, high = (pivot - delta).isoformat(), (pivot + delta).isoformat()
         before = self.conn.execute(
             "SELECT * FROM media WHERE lat IS NOT NULL AND taken_at IS NOT NULL"
-            " AND place != '' AND taken_at BETWEEN ? AND ? ORDER BY taken_at DESC LIMIT 1",
+            f" AND place != ''{exact} AND taken_at BETWEEN ? AND ?"
+            " ORDER BY taken_at DESC LIMIT 1",
             (low, taken_at),
         ).fetchone()
         after = self.conn.execute(
             "SELECT * FROM media WHERE lat IS NOT NULL AND taken_at IS NOT NULL"
-            " AND place != '' AND taken_at BETWEEN ? AND ? ORDER BY taken_at ASC LIMIT 1",
+            f" AND place != ''{exact} AND taken_at BETWEEN ? AND ?"
+            " ORDER BY taken_at ASC LIMIT 1",
             (taken_at, high),
         ).fetchone()
         best, best_gap = None, None
