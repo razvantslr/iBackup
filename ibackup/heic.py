@@ -18,6 +18,10 @@ SUBSAMPLING_420 = 2
 THUMB = 32
 SAME_PICTURE_MAX = 6.0   # mean absolute RGB difference of 32x32 thumbnails
 SAME_CELL_MAX = 30       # largest difference of one cell: a local edit
+# Two edits of one photo can differ by a small spot or a slight tint. Measured on the
+# same edit converted twice: mean 0.2, largest 4, in blocks of 8 x 8 pixels.
+SAME_EDIT_MEAN = 0.6
+SAME_EDIT_MAX = 8
 # EXIF Orientation -> the Pillow transpose that shows the picture upright
 UPRIGHT = {2: "FLIP_LEFT_RIGHT", 3: "ROTATE_180", 4: "FLIP_TOP_BOTTOM", 5: "TRANSPOSE",
            6: "ROTATE_270", 7: "TRANSVERSE", 8: "ROTATE_90"}
@@ -142,6 +146,23 @@ def to_jpg(path) -> bytes:
     """The HEIC at `path` as a JPG with the same date, GPS and upright pixels."""
     pillow_heif, Image = load_heif()
     return convert_bytes(Image, str(path), heic_meta(pillow_heif, str(path)))
+
+
+def same_edit(heic_path, jpg_path) -> bool:
+    """`same_picture`, but strict enough to tell two edits of one photo apart."""
+    if not same_picture(heic_path, jpg_path):
+        return False
+    from PIL import ImageChops, ImageOps, ImageStat
+    _, Image = load_heif()
+    small = []
+    for path in (heic_path, jpg_path):
+        with Image.open(path) as img:
+            small.append(ImageOps.exif_transpose(img).convert("RGB").reduce(8))
+    if small[0].size != small[1].size:
+        return False
+    diff = ImageChops.difference(*small)
+    return (sum(ImageStat.Stat(diff).mean) / 3 <= SAME_EDIT_MEAN
+            and max(high for _, high in diff.getextrema()) <= SAME_EDIT_MAX)
 
 
 def same_picture(heic_path, jpg_path) -> bool:

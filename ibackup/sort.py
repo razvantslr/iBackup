@@ -45,7 +45,7 @@ VERY_CLOSE = timedelta(minutes=5)
 SAME_MOMENT = timedelta(seconds=3)
 # The dates that say when it was taken. Not here: EXIF DateTime and the time in a
 # movie's header, which an edit or an export sets anew.
-EXACT = ("exif:DateTimeOriginal", "exif:DateTimeDigitized", "qt:creationdate", "qt:day")
+EXACT = pipeline.CAPTURE_DATE
 
 SCANNERS = re.compile(r"noritsu|frontier|plustek|scan|epson|flextight|pakon|reflecta", re.IGNORECASE)
 _IN_MONTH = re.compile(r"(\d{4})/(0[1-9]|1[0-2])_[^/]+/(?:(.+)/)?([^/]+)")

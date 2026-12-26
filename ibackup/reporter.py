@@ -92,6 +92,7 @@ class Reporter:
         "restore_failed": "of which could not get it (see errors)",
         "filtered": "skipped by the media type filter",
         "companions": "of which paired files (Live Photo / .AAE)",
+        "edits": "of which edited versions (IMG_E...)",
         "no_exif_date": "no date in metadata (used filename/mtime)",
         "no_gps": "without GPS coordinates",
         "inferred_places": "locations guessed from neighbouring photos",

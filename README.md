@@ -265,6 +265,10 @@ never replaces an exact date, and it marks what it writes (EXIF UserComment
   Originals**. On *Automatic* the iPhone converts HEIC to JPEG while copying, so
   you get a different file from the original - a different fingerprint too, which
   means it will be copied again on every run.
+- Over AFC an edited photo or video comes in both ways: the original, and the edited
+  version next to it as `IMG_E1234` (the phone keeps it outside `/DCIM`).
+  Edited again later, it comes in once more, as `IMG_E1234_2`.
+  Slow motion without a rendered file on the phone comes in only as the original.
 - We read `/DCIM`, the camera roll. Photos that live only in iCloud and are not
   downloaded to the phone will not appear; for those, set
   `Settings > Photos > Download and Keep Originals` and wait for the sync.

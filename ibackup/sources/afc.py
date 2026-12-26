@@ -14,14 +14,20 @@ from __future__ import annotations
 import asyncio
 import inspect
 import posixpath
+import re
 import threading
 import time
 from pathlib import Path
 from typing import Iterator
 
+from ..mediameta import kind_for_name
 from .base import Source, SourceItem, SourceLost, accepts_kind
 
 DEFAULT_ROOTS = ("/DCIM",)
+# An edited photo keeps its original in /DCIM; the edited version is here, as
+# DCIM/100APPLE/IMG_1234/Adjustments/FullSizeRender.jpg (and .mov for its clip).
+EDITS = "/PhotoData/Mutations"
+RENDERED = "FullSizeRender"
 MAX_DEPTH = 6
 CHUNK = 4 * 1024 * 1024
 ANSWER_SECONDS = 120  # also the time to accept "Trust This Computer"
@@ -108,6 +114,10 @@ def _import_pymobiledevice3():
     return create_using_usbmux, AfcService
 
 
+def edited_name(stem: str) -> str:
+    return re.sub(r"^IMG_(?=\d)", "IMG_E", stem) if re.match(r"IMG_\d", stem) else f"{stem}_E"
+
+
 def list_devices() -> list[dict]:
     """The phones visible over USB, for the `devices` command."""
     try:
@@ -164,6 +174,7 @@ class AfcSource(Source):
         self.label = f"iPhone AFC ({name or 'unknown'})"
         self.roots = list(roots)
         self.accept_kinds = set(accept_kinds) if accept_kinds is not None else None
+        self._edit_dirs: dict[str, bool] = {}
         self._supports_seek = all(
             hasattr(self.afc, attr) for attr in ("fopen", "fread", "fclose")
         )
@@ -218,6 +229,8 @@ class AfcSource(Source):
                                  f"({type(exc).__name__}: {exc})") from exc
             self._skip(path, f"folder not readable: {type(exc).__name__}: {exc}")
             return
+        folders = []
+        found: dict[str, set[str]] = {}     # stem -> the kinds it has here
         for name in names:
             if name in (".", ".."):
                 continue
@@ -226,27 +239,91 @@ class AfcSource(Source):
             if not info:
                 continue  # _stat noted it
             if self._is_dir(info):
-                yield from self._walk(child, depth + 1)
+                folders.append(child)
                 continue
             if not self._accepts(name):
                 self._ignore(name)
                 continue
-            size = int(info.get("st_size") or 0)
-            if size <= 0:
-                self._skip(child, "empty file")
+            item = self._item(child, name, path, info)
+            if item is not None:
+                found.setdefault(item.stem, set()).add(kind_for_name(name))
+                yield item
+        # The files of one folder stay together: the importer groups them by folder.
+        yield from self._edits(path, found, {posixpath.splitext(n)[0] for n in names})
+        for child in folders:
+            yield from self._walk(child, depth + 1)
+
+    def _item(self, path: str, name: str, rel_dir: str, info: dict,
+              edit_of: str = "") -> SourceItem | None:
+        size = int(info.get("st_size") or 0)
+        if size <= 0:
+            self._skip(path, "empty file")
+            return None
+        mtime = info.get("st_mtime")
+        stamp = None
+        if hasattr(mtime, "timestamp"):
+            try:
+                stamp = mtime.timestamp()
+            except Exception:
+                stamp = None
+        elif isinstance(mtime, (int, float)):
+            # AFC sometimes reports nanoseconds.
+            stamp = float(mtime) / 1e9 if mtime > 1e12 else float(mtime)
+        return SourceItem(ref=path, name=name, rel_dir=rel_dir, size=size,
+                          mtime=stamp, kind=self.kind, edit_of=edit_of)
+
+    def _edits(self, path: str, found: dict[str, set[str]],
+               listed: set[str]) -> Iterator[SourceItem]:
+        """The edited versions of the files found in this folder, with the names
+        Windows shows for them: IMG_E1234.JPG for IMG_1234.HEIC."""
+        root = EDITS + path
+        if not self._has_dir(root):
+            return
+        skipped = {posixpath.splitext(p)[0] for p, _ in self.skipped}
+        for stem in self._list(root):
+            folder = f"{root}/{stem}/Adjustments"
+            if "Adjustments" not in self._list(f"{root}/{stem}"):
                 continue
-            mtime = info.get("st_mtime")
-            stamp = None
-            if hasattr(mtime, "timestamp"):
-                try:
-                    stamp = mtime.timestamp()
-                except Exception:
-                    stamp = None
-            elif isinstance(mtime, (int, float)):
-                # AFC sometimes reports nanoseconds.
-                stamp = float(mtime) / 1e9 if mtime > 1e12 else float(mtime)
-            yield SourceItem(ref=child, name=name, rel_dir=path, size=size,
-                             mtime=stamp, kind=self.kind)
+            for name in self._list(folder):
+                base, ext = posixpath.splitext(name)
+                kind = kind_for_name(name)
+                if base != RENDERED or kind not in ("photo", "video"):
+                    continue
+                child = f"{folder}/{name}"
+                original = found.get(stem, set()) & {"photo", "video"}
+                if not original:
+                    if stem not in listed or f"{path}/{stem}" in skipped:
+                        self._skip(child, "an edited version without its original")
+                    continue    # else the original is of a kind that is not wanted
+                if kind == "photo" and "photo" not in original:
+                    continue    # a still that the phone made of an edited video
+                if not self._accepts(name):
+                    continue
+                info = self._stat(child)
+                item = info and self._item(child, edited_name(stem) + ext.upper(),
+                                           path, info, edit_of=stem)
+                if item:
+                    yield item
+
+    def _list(self, path: str) -> list[str]:
+        try:
+            return sorted(n for n in self._ask(self.afc.listdir, path)
+                          if n not in (".", ".."))
+        except SourceLost:
+            raise
+        except Exception as exc:
+            self._skip(path, f"folder not readable: {type(exc).__name__}: {exc}")
+            return []
+
+    def _has_dir(self, path: str) -> bool:
+        """Whether the phone has this folder. Asked from the top down, so that one
+        that is missing (no edits) is not taken for one that cannot be read."""
+        if path == "/":
+            return True
+        if path not in self._edit_dirs:
+            parent, name = posixpath.split(path)
+            self._edit_dirs[path] = self._has_dir(parent) and name in self._list(parent)
+        return self._edit_dirs[path]
 
     def iter_items(self) -> Iterator[SourceItem]:
         for root in self.roots:

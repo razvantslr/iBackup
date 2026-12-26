@@ -506,6 +506,44 @@ class RestoreDatesTests(AdoptTestCase):
             db.conn.execute("DELETE FROM media WHERE filename = 'IMG_0600.jpg'")
         self.check_restored()
 
+    def test_edited_versions_from_an_iphone_go_next_to_the_old_files(self):
+        """The originals are in the backup already, in folders that must not change."""
+        phone = self.root / "iphone"
+        dcim = phone / "DCIM" / "100APPLE"
+        dcim.mkdir(parents=True)
+        shutil.copy2(self.october / "Vila Nova" / "IMG_0089.jpg", dcim / "IMG_0089.JPG")
+        shutil.copy2(self.dest / "2011" / "05_May" / "party" / "a.jpg", dcim / "IMG_0011.JPG")
+        for stem, taken in ("IMG_0089", DAY), ("IMG_0011", None):
+            edit = phone / "PhotoData/Mutations/DCIM/100APPLE" / stem / "Adjustments"
+            write_heic(edit / "FullSizeRender.heic", 41, taken)
+            write_jpg(edit / "PenultimateFullSizeRender.jpg", 42)
+        with unittest.mock.patch.object(
+                afc, "_import_pymobiledevice3",
+                fakes.afc_import_hook(fakes.FakeAsyncAfcService(phone))):
+            code, out = self.run_cli("import", "--source", "iphone:afc")
+        self.assertEqual(code, 0, out)
+        now = self.files()
+        self.assertEqual({k: now.get(k) for k in self.before}, self.before)
+        expected = ["2011/05_May/party/IMG_E0011.jpg",
+                    "2022/10_October/Vila Nova/IMG_E0089.jpg"]
+        self.assertEqual(sorted(now.keys() - self.before.keys()), expected)
+        for command in ("reorganize", "relocate", "regeocode"):
+            self.assertEqual(self.run_cli(command)[0], 0, command)
+        self.assertEqual(self.files(), now)
+
+    def test_two_edits_of_one_photo_are_told_apart(self):
+        a = write_heic(self.root / "a.HEIC", 41, DAY)
+        (self.root / "a.jpg").write_bytes(heic.to_jpg(a))
+        self.assertTrue(heic.same_edit(a, self.root / "a.jpg"))
+        img = Image.open(self.root / "a.jpg")
+        spot = img.copy()
+        ImageDraw.Draw(spot).rectangle((300, 200, 304, 204), fill=(0, 0, 0))
+        spot.save(self.root / "spot.jpg", quality=95)
+        img.point(lambda v: min(255, v + 3)).save(self.root / "tint.jpg", quality=95)
+        for name in ("spot.jpg", "tint.jpg"):
+            self.assertTrue(heic.same_picture(a, self.root / name), name)
+            self.assertFalse(heic.same_edit(a, self.root / name), name)
+
     def test_scan_only_says_what_it_would_do(self):
         out = self.restore("scan")
         self.assertIn("JPGs without a date: 1.", out)

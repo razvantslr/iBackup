@@ -197,6 +197,178 @@ class AfcSourceTests(PhoneTestCase):
         self.assertEqual([path for path, _ in source.skipped], ["/DCIM/101APPLE"])
 
 
+    # --- edited versions ---
+
+    def edit(self, stem, *names, folder="100APPLE", data=b"edited"):
+        where = (self.phone / "PhotoData" / "Mutations" / "DCIM" / folder / stem
+                 / "Adjustments")
+        where.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            (where / name).write_bytes(data + stem.encode() + name.encode())
+        return where
+
+    def edits(self, **kwargs):
+        source, _ = self.make_source(**kwargs)
+        found = {i.name: i for i in source.iter_items() if i.edit_of}
+        return found, source
+
+    def test_edited_versions_come_with_their_original(self):
+        self.populate_phone()
+        self.edit("IMG_0001", "FullSizeRender.jpg", "Adjustments.plist",
+                  "PenultimateFullSizeRender.jpg")
+        self.edit("IMG_0002", "FullSizeRender.heic", "FullSizeRender.mov")
+        self.edit("IMG_0100", "FullSizeRender.jpg", folder="101APPLE")
+        found, source = self.edits()
+        self.assertEqual(sorted(found), ["IMG_E0001.JPG", "IMG_E0002.HEIC",
+                                         "IMG_E0002.MOV", "IMG_E0100.JPG"])
+        item = found["IMG_E0001.JPG"]
+        self.assertEqual((item.rel_dir, item.edit_of), ("/DCIM/100APPLE", "IMG_0001"))
+        self.assertIn("FullSizeRender.jpg", item.ref)
+        self.assertEqual(source.skipped, [])
+
+    def test_the_still_of_an_edited_video_is_left_out(self):
+        dcim = self.populate_phone()
+        (dcim / "IMG_0003.MOV").write_bytes(synth.build_mov())
+        self.edit("IMG_0003", "FullSizeRender.jpg", "FullSizeRender.mov")
+        self.assertEqual(list(self.edits()[0]), ["IMG_E0003.MOV"])
+
+    def test_an_edit_without_its_original_is_reported(self):
+        self.populate_phone()
+        self.edit("IMG_0777", "FullSizeRender.jpg")
+        found, source = self.edits()
+        self.assertEqual(found, {})
+        self.assertIn("without its original", source.skipped[0][1])
+
+    def test_a_folder_of_edits_that_cannot_be_read_is_reported(self):
+        self.populate_phone()
+        self.edit("IMG_0001", "FullSizeRender.jpg")
+        source, service = self.make_source()
+        real = service.listdir
+
+        def flaky(path):
+            if path == "/PhotoData/Mutations":
+                raise OSError("device busy")
+            return real(path)
+
+        with patch.object(service, "listdir", flaky):
+            items = list(source.iter_items())
+        self.assertEqual(len(items), 4)
+        self.assertEqual([p for p, _ in source.skipped], ["/PhotoData/Mutations"])
+
+    def test_a_video_filter_leaves_edited_photos_out(self):
+        self.populate_phone()
+        self.edit("IMG_0002", "FullSizeRender.heic", "FullSizeRender.mov")
+        self.edit("IMG_0001", "FullSizeRender.jpg", "FullSizeRender.mov")
+        self.assertEqual(list(self.edits(accept_kinds={"video"})[0]), ["IMG_E0002.MOV"])
+        self.cfg.kinds = ["video"]
+        stats, rows = self.import_from(self.make_source(accept_kinds={"video"})[0])
+        self.assertEqual(sorted(r["filename"] for r in rows),
+                         ["IMG_0002.MOV", "IMG_E0002.MOV"])
+        self.assertEqual(stats.source_skipped, 0)
+
+    def test_an_edited_clip_is_kept_when_only_photos_are_left_out(self):
+        self.populate_phone()
+        self.edit("IMG_0002", "FullSizeRender.heic", "FullSizeRender.mov")
+        self.cfg.kinds = ["video", "screenshot"]
+        _, rows = self.import_from(self.make_source(accept_kinds={"video", "screenshot"})[0])
+        self.assertEqual(sorted(r["filename"] for r in rows if r["kind"] == "video"),
+                         ["IMG_0002.MOV", "IMG_E0002.MOV"])
+
+    def test_an_empty_original_does_not_stop_the_import(self):
+        dcim = self.populate_phone()
+        (dcim / "IMG_0001.JPG").write_bytes(b"")
+        self.edit("IMG_0001", "FullSizeRender.jpg")
+        stats, rows = self.import_from(self.make_source()[0])
+        self.assertEqual((stats.source_skipped, stats.errors, len(rows)), (2, 0, 3))
+
+    def test_a_folder_with_files_and_a_subfolder_keeps_its_edits(self):
+        dcim = self.populate_phone()
+        synth.write_photo(dcim / "AAA" / "IMG_0050.JPG", datetime(2025, 1, 14), None)
+        self.edit("IMG_0001", "FullSizeRender.jpg")
+        _, rows = self.import_from(self.make_source()[0])
+        self.assertIn("IMG_E0001.JPG", [r["filename"] for r in rows])
+
+    def test_the_edit_of_a_numbered_original_gets_its_number(self):
+        self.populate_phone()
+        other = self.phone / "DCIM" / "102APPLE"
+        synth.write_photo(other / "IMG_0001.JPG", datetime(2025, 1, 15), BARCELONA,
+                          payload=b"other" * 90)
+        self.edit("IMG_0001", "FullSizeRender.jpg", folder="102APPLE")
+        _, rows = self.import_from(self.make_source()[0])
+        names = {r["filename"]: r["taken_at"][:10] for r in rows}
+        self.assertEqual((names["IMG_0001_2.JPG"], names["IMG_E0001_2.JPG"]),
+                         ("2025-01-15", "2025-01-15"))
+
+    def test_a_photo_from_before_1970_and_its_edit(self):
+        dcim = self.populate_phone()
+        synth.write_photo(dcim / "IMG_0009.JPG", datetime(1965, 5, 1, 12, 0), None)
+        self.edit("IMG_0009", "FullSizeRender.jpg")
+        stats, rows = self.import_from(self.make_source()[0])
+        self.assertEqual(stats.errors, 0)
+        self.assertIn("IMG_E0009.JPG", [r["filename"] for r in rows])
+
+    def test_an_edit_made_again_comes_in_again_and_a_scan_copies_nothing(self):
+        self.populate_phone()
+        self.edit("IMG_0001", "FullSizeRender.jpg")
+        self.import_from(self.make_source()[0])
+        self.edit("IMG_0001", "FullSizeRender.jpg", data=b"edited once more")
+        before = self.rel_paths()
+        with Database(self.cfg.db_path) as db:
+            stats = pipeline.Importer(self.cfg, db, Geocoder(CITIES), self.report,
+                                      dry_run=True).import_source(self.make_source()[0])
+        self.assertEqual((stats.imported, self.rel_paths()), (1, before))
+        _, rows = self.import_from(self.make_source()[0])
+        self.assertIn("IMG_E0001_2.JPG", [r["filename"] for r in rows])
+
+    def test_the_edit_goes_next_to_its_original_with_its_date(self):
+        self.populate_phone()
+        where = self.edit("IMG_0001", "FullSizeRender.jpg")
+        synth.write_photo(where / "FullSizeRender.jpg", datetime(2026, 9, 1), None)
+        os.utime(where / "FullSizeRender.jpg", (1_790_000_000, 1_790_000_000))
+        self.edit("IMG_0002", "FullSizeRender.heic", "FullSizeRender.mov")
+        stats, rows = self.import_from(self.make_source()[0])
+        by_name = {r["filename"]: r for r in rows}
+        for name in ("IMG_0001.JPG", "IMG_0002.HEIC", "IMG_0002.MOV"):
+            old, new = by_name[name], by_name[name.replace("IMG_", "IMG_E")]
+            self.assertEqual(Path(new["rel_path"]).parent, Path(old["rel_path"]).parent)
+            self.assertEqual(new["taken_at"], by_name[name.replace("MOV", "HEIC")]["taken_at"])
+            self.assertEqual(new["place"], "Barcelona")
+        taken = datetime(2025, 1, 14, 18, 0)
+        file = self.dest / by_name["IMG_E0001.JPG"]["rel_path"]
+        self.assertEqual(file.stat().st_mtime, taken.timestamp())
+        self.assertEqual((stats.edits, stats.errors), (3, 0))
+
+        again, rows_again = self.import_from(self.make_source()[0])
+        self.assertEqual((again.imported, len(rows_again)), (0, len(rows)))
+
+    def test_an_edited_screenshot_stays_a_screenshot(self):
+        self.populate_phone()
+        self.edit("IMG_0100", "FullSizeRender.jpg", folder="101APPLE")
+        _, rows = self.import_from(self.make_source()[0])
+        old, new = (next(r for r in rows if r["filename"] == n)
+                    for n in ("IMG_0100.PNG", "IMG_E0100.JPG"))
+        self.assertEqual((new["kind"], Path(new["rel_path"]).parent),
+                         ("screenshot", Path(old["rel_path"]).parent))
+
+    def test_an_edit_waits_when_its_original_fails(self):
+        self.populate_phone()
+        self.edit("IMG_0001", "FullSizeRender.jpg")
+        source, service = self.make_source()
+        real = source._fetch
+
+        def failing(item, target):
+            if item.name == "IMG_0001.JPG":
+                raise IOError("cable")
+            real(item, target)
+
+        with patch.object(source, "_fetch", failing):
+            stats, rows = self.import_from(source)
+        self.assertEqual(stats.errors, 1)
+        self.assertNotIn("IMG_E0001.JPG", [r["filename"] for r in rows])
+        _, rows = self.import_from(self.make_source()[0])
+        self.assertIn("IMG_E0001.JPG", [r["filename"] for r in rows])
+
+
 class AsyncAfcSourceTests(AfcSourceTests):
     """The same behaviour with the async calls of pymobiledevice3 8 and later."""
     service_class = fakes.FakeAsyncAfcService

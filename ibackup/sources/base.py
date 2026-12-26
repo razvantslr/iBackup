@@ -25,6 +25,7 @@ class SourceItem:
     size: int
     mtime: float | None = None
     kind: str = "folder"  # source type, stored in the index
+    edit_of: str = ""     # stem of the original in rel_dir, for an edited version
 
     @property
     def stem(self) -> str:

@@ -17,7 +17,7 @@ import re
 import shutil
 import traceback
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import islice
 from pathlib import Path, PurePosixPath
@@ -45,6 +45,8 @@ WITH_ADOPTED = "adopted-photo"
 # taken_at_source when only the year/month folder tells the date.
 FOLDER_DATE = "folder"
 NOT_EXACT = (FOLDER_DATE, exif.ESTIMATED)
+# taken_at_source of a date that the camera wrote; an edit or an export sets others.
+CAPTURE_DATE = ("exif:DateTimeOriginal", "exif:DateTimeDigitized", "qt:creationdate", "qt:day")
 # In an adopted backup, a position this close to one the other tool had named gets
 # the same name: the geocoder knows only the big cities, or other spellings.
 SAME_PLACE_KM = 2.0
@@ -66,6 +68,10 @@ class Anchor:
     lat: float | None
     lon: float | None
     gps_source: str
+    # The row itself: what an edited version of this file takes over.
+    kind: str = ""
+    date: datetime | None = None
+    date_source: str = ""
 
 
 @dataclass
@@ -74,6 +80,7 @@ class Stats:
     imported: int = 0
     duplicates: int = 0
     companions: int = 0
+    edits: int = 0
     errors: int = 0
     no_exif_date: int = 0
     no_gps: int = 0
@@ -112,7 +119,7 @@ def group_items(items):
             yield from _flush(buffer)
             buffer = {}
         current_dir = item.rel_dir
-        buffer.setdefault((item.rel_dir, item.stem.lower()), []).append(item)
+        buffer.setdefault((item.rel_dir, (item.edit_of or item.stem).lower()), []).append(item)
     if buffer:
         yield from _flush(buffer)
 
@@ -217,15 +224,37 @@ class Importer:
     # --- group -------------------------------------------------------------
 
     def _process_group(self, source: Source, group: list[SourceItem]) -> None:
+        edits = [it for it in group if it.edit_of]
+        errors = self.stats.errors
+        anchor = self._process_shot(source, [it for it in group if not it.edit_of], None)
+        if not edits:
+            return
+        if anchor is None:
+            # It failed (the next run tries again) or its kind is not wanted.
+            say = self.report.warn if self.stats.errors > errors else self.report.detail
+            say(f"edited version left out, like its original: {_source_path(edits[0])}")
+            return
+        self.stats.edits += len(edits)
+        # The original may have a number or a date in its name; the edit gets them too.
+        name, edit = edits[0].edit_of, edits[0].stem
+        stem = anchor.stem.replace(name, edit, 1) if name in anchor.stem else edit
+        self._process_shot(source, edits, replace(anchor, stem=sanitize_component(stem)))
+
+    def _process_shot(self, source: Source, group: list[SourceItem],
+                      original: Anchor | None) -> Anchor | None:
+        """One photo or video with its paired files. `original`: these are its
+        edited version, which goes next to it."""
         primary = pick_primary(group, self.cfg.heic_to_jpg)
         others = [it for it in group if it is not primary]
         group_key = None
         if others:
             group_key = f"{primary.rel_dir}|{primary.stem}".lower()
-        anchor = self._safe_process(source, primary, group_key, None)
+        anchor = self._safe_process(source, primary, group_key, original)
         for item in others:
             self.stats.companions += 1
-            self._safe_process(source, item, group_key, anchor)
+            other = self._safe_process(source, item, group_key, anchor or original)
+            anchor = anchor or other    # the photo failed or is not wanted, its clip is
+        return anchor
 
     def _safe_process(self, source, item, group_key, anchor) -> Anchor | None:
         try:
@@ -397,7 +426,8 @@ class Importer:
                     continue
             elif (taken.year, taken.month) != (meta.taken_at.year, meta.taken_at.month):
                 continue
-            if heic.same_picture(path, self.cfg.dest / row["rel_path"]):
+            same = heic.same_edit if item.edit_of else heic.same_picture
+            if same(path, self.cfg.dest / row["rel_path"]):
                 yield row
 
     def _edited_original(self, item: SourceItem, meta: MediaMeta):
@@ -442,6 +472,8 @@ class Importer:
             place_source=(WITH_ADOPTED if get("source_kind") == ADOPTED
                           else get("place_source") or ""),
             lat=get("lat"), lon=get("lon"), gps_source=get("gps_source") or "",
+            kind=get("kind") or "", date=_parse_taken(raw),
+            date_source=get("taken_at_source") or "",
         )
 
     # --- writing to the destination ----------------------------------------
@@ -464,7 +496,17 @@ class Importer:
                 self.report.detail(
                     f"screenshot ({meta.screenshot_reason}): {_source_path(item)}")
 
-            if self.cfg.adopted and meta.screenshot_reason == BARE_PNG:
+            if item.edit_of:
+                # An edit loses the label, and often the date and the place.
+                if meta.kind != "video" and anchor.kind in ("photo", "screenshot"):
+                    meta.kind = anchor.kind
+                if anchor.date is not None and (
+                        anchor.date_source in CAPTURE_DATE
+                        or meta.taken_at_source not in CAPTURE_DATE):
+                    meta.taken_at, meta.taken_at_source = anchor.date, anchor.date_source
+
+            if (self.cfg.adopted and meta.screenshot_reason == BARE_PNG
+                    and not item.edit_of):
                 meta.kind = "photo"
                 self.report.info(f"PNG without the iPhone's screenshot label, stored "
                                  f"as a photo: {_source_path(item)}")
@@ -503,7 +545,7 @@ class Importer:
 
         if anchor is not None:
             # Paired files go next to their photo, carrying the same data.
-            taken_at = anchor.taken_at or meta.taken_at
+            taken_at = meta.taken_at if item.edit_of else anchor.taken_at or meta.taken_at
             place, place_source = anchor.place, anchor.place_source
             lat, lon = (meta.lat, meta.lon) if meta.has_gps else (anchor.lat, anchor.lon)
             gps_source = meta.gps_source or anchor.gps_source
@@ -542,7 +584,8 @@ class Importer:
         why = (f"{meta.kind}; {date_note}; "
                f"place {place} ({place_source or 'no GPS'})")
         if anchor is not None:
-            why += "; paired with its photo"
+            why += "; edited version, next to its original" if item.edit_of \
+                else "; paired with its photo"
         if convert:
             why += "; HEIC converted to JPG"
 
@@ -558,7 +601,11 @@ class Importer:
                 heic_md5 = file_md5(local.path)
                 stored, stored_fp = self._to_jpg(local)
             self._ensure_space(stored_fp.size)
-            self._place_file(stored, dest_abs, stored_fp, item)
+            # The file time of an edit is when it was edited, not when it was taken.
+            timed = item
+            if item.edit_of and taken_at and taken_at.year >= 1971:  # Windows' limit
+                timed = replace(item, mtime=taken_at.timestamp())
+            self._place_file(stored, dest_abs, stored_fp, timed)
             self.stats.imported += 1
             self.stats.converted += convert
             self.stats.bytes_copied += stored_fp.size
@@ -583,6 +630,7 @@ class Importer:
             dest_dir=PurePosixPath(rel_final).parent,
             stem=PurePosixPath(rel_final).stem, taken_at=taken_at, place=place,
             place_source=place_source, lat=lat, lon=lon, gps_source=gps_source,
+            kind=meta.kind, date=taken_at, date_source=meta.taken_at_source,
         )
 
     def _on_same_photo(self, item: SourceItem, path: Path, fp: Fingerprint,
